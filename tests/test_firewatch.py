@@ -211,6 +211,33 @@ class ImporterTest(unittest.TestCase):
         conn.close()
 
 
+    def test_probe_paths_and_script_user_agents(self):
+        from utils import primary_junk_definitions as rules
+        for route in ("/credentials.json", "/appsettings.Production.json", "/config.yaml", "/database.sql",
+                      "/wp-config.php.bak", "/.s3cfg", "/.docker/config.json", "/docker-compose.yml",
+                      "/_profiler/phpinfo", "/wp/", "/env.js"):
+            self.assertTrue(rules.is_junk_probe(route), route)
+        for route in ("/", "/docExplore", "/assets/config.json", "/textView"):
+            self.assertFalse(rules.is_junk_probe(route), route)
+        for ua in ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "WordPress/6.4.3; https://x.org",
+                   "Mozilla/5.0 (compatible; pathscan/1.0)", "crusader-worker/1.0"):
+            self.assertEqual(rules.ua_label(ua), rules.BOT, ua)
+        chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+        self.assertIsNone(rules.ua_label(chrome))
+
+    def test_503s_are_not_errors(self):
+        # nginx's rate limit answers 503; Uptime shouldn't count that against the app.
+        from utils import queries
+        self.live.write_text(line(1) + line(2).replace(" 200 ", " 503 ") + line(3).replace(" 200 ", " 502 "))
+        self.ingest()
+        conn = db.connect(self.db_path)
+        day = datetime.date(2025, 11, 14)
+        scope = queries.Scope(["app1"], day, day).resolve(conn)
+        counts = queries.per_app_per_day(conn, scope, count_junk=False)["app1"][day]
+        conn.close()
+        self.assertEqual((counts["total"], counts["2xx"], counts["5xx"]), (3, 1, 1))
+
+
 class PageTest(unittest.TestCase):
     """Every view renders from the sample logs, and filters and links behave."""
 

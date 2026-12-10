@@ -100,6 +100,10 @@ def per_app_per_day(conn, scope, count_junk=True):
     Feeds the Uptime bars, the Per App Per Day charts and the junk column.
     Returns {app: {date: {"total", "2xx", "5xx", "junk"}}}.
 
+    "5xx" leaves out 503s. On these servers a 503 is nginx's rate limit turning a busy
+    visitor away before the app sees the request, so it says nothing about the app's
+    health.
+
     Two queries, so that each reads only an index: traffic from the traffic index,
     junk from the (app_id, ts, junk) index. Junk is the bulk of the lines, so the Uptime
     view, which doesn't show it, passes count_junk=False.
@@ -111,7 +115,7 @@ def per_app_per_day(conn, scope, count_junk=True):
     where, params = scope.where(junk=False)
     for app_id, d, total, ok, err in conn.execute(f"""
             SELECT app_id, ts / {DAY} AS d, COUNT(*),
-                   SUM(status BETWEEN 200 AND 299), SUM(status BETWEEN 500 AND 599)
+                   SUM(status BETWEEN 200 AND 299), SUM(status BETWEEN 500 AND 599 AND status != 503)
             FROM requests WHERE {where} GROUP BY app_id, d""", params):
         out[names[app_id]][day_from_number(d)] = {**empty, "total": total, "2xx": ok, "5xx": err}
 

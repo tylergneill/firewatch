@@ -51,7 +51,7 @@ UPTIME_COLORS = {
     "red": "Activity, but no 200s",
     "yellow": "High 5xx/2xx error ratio (>= 10%)",
     "green": "Healthy (5xx/2xx < 10%)",
-    "blue": "Activity, 200s, and no 5xx errors",
+    "blue": "Activity, 200s, and no 5xx errors (503s from the rate limit don't count)",
 }
 
 

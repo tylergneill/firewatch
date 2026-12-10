@@ -80,6 +80,16 @@ JUNK_PROBE_PATTERNS = [
     r"/(env|git|config|configs|conf|settings|production|app|home)\.zip$",
     r"\.php$",
     r"/cgi-bin/",
+    r"phpinfo",
+    r"^/wp(/|-(admin|content|includes|json))",  # WordPress, which none of the apps run
+    # Secrets and backups left lying around: config files, credentials, database dumps.
+    r"^/(credentials|config|settings|appsettings(\.[\w-]+)?)\.(json|ya?ml)$",
+    r"^/credentials$",
+    r"^/env\.js$",
+    r"\.(sql|bak)$",
+    r"(^|/)\.s3cfg$",
+    r"(^|/)\.docker/",
+    r"(^|/)docker-compose\.ya?ml$",
 ]
 
 BLOCKED_NETWORKS = [ipaddress.ip_network(cidr) for cidr in BLOCKED_CIDRS]
@@ -115,10 +125,13 @@ BOT_UA_PATTERNS = [
     r"java/", r"libwww", r"perl", r"ruby", r"axios", r"node-fetch", r"undici",
     r"powershell", r"headless", r"phantomjs", r"selenium", r"playwright", r"puppeteer",
     r"zgrab", r"masscan", r"nmap", r"nuclei", r"censys", r"xpanse", r"l9explore",
-    r"scanner", r"scanning", r"survey", r"ntrip",
+    r"scanner", r"scanning", r"survey", r"ntrip", r"pathscan", r"crusader",
+    r"^wordpress/",         # another WordPress site fetching a page (pingbacks, previews)
     r"^node(/|$)",          # Node.js's own fetch
     r"^mozilla/5\.0$",      # "Mozilla/5.0" and nothing else: a script pretending
     r"^\\x22",              # starts with an escaped quote: a broken script
+    r"applewebkit/[\d.]+\s*$",  # cut off after AppleWebKit: every real browser goes on
+                                # with "(KHTML, like Gecko)" and its own name
 ]
 # Phones whose name contains "bot" (the Cubot brand) are people.
 NOT_BOT_UA_PATTERNS = [r"cubot"]
