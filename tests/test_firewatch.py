@@ -215,7 +215,7 @@ class ImporterTest(unittest.TestCase):
         from utils import primary_junk_definitions as rules
         for route in ("/credentials.json", "/appsettings.Production.json", "/config.yaml", "/database.sql",
                       "/wp-config.php.bak", "/.s3cfg", "/.docker/config.json", "/docker-compose.yml",
-                      "/_profiler/phpinfo", "/wp/", "/env.js"):
+                      "/_profiler/phpinfo", "/wp/", "/wordpress/", "/.aws/credentials", "/env.js"):
             self.assertTrue(rules.is_junk_probe(route), route)
         for route in ("/", "/docExplore", "/assets/config.json", "/textView"):
             self.assertFalse(rules.is_junk_probe(route), route)

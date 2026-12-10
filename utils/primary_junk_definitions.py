@@ -81,13 +81,14 @@ JUNK_PROBE_PATTERNS = [
     r"\.php$",
     r"/cgi-bin/",
     r"phpinfo",
-    r"^/wp(/|-(admin|content|includes|json))",  # WordPress, which none of the apps run
+    r"^/(wp|wordpress)(/|-(admin|content|includes|json))",  # WordPress, which none of the apps run
     # Secrets and backups left lying around: config files, credentials, database dumps.
     r"^/(credentials|config|settings|appsettings(\.[\w-]+)?)\.(json|ya?ml)$",
     r"^/credentials$",
     r"^/env\.js$",
     r"\.(sql|bak)$",
     r"(^|/)\.s3cfg$",
+    r"(^|/)\.aws/",
     r"(^|/)\.docker/",
     r"(^|/)docker-compose\.ya?ml$",
 ]
