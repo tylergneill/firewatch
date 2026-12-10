@@ -181,6 +181,10 @@ class PageTest(unittest.TestCase):
         page = self.get("start_date=2025-11-14&end_date=2025-11-14")
         self.assertNotIn("No data after", page)
 
+    def test_staging_row_is_hidden_unless_a_staging_app_is_shown(self):
+        self.assertIn('<tr id="staging_row" hidden>', self.get(self.base))
+        self.assertIn('<tr id="staging_row" >', self.get("apps=hansel-stg&start_date=2025-11-14"))
+
     def test_logs_are_capped(self):
         page = self.get(f"view_mode=logs&num_lines=5&{self.base}")
         self.assertRegex(page, r"latest 5 of [\d,]+ lines")

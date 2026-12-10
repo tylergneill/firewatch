@@ -33,25 +33,57 @@ window.addEventListener('pageshow', () => {
 });
 
 // --- App selector --------------------------------------------------------------------
+// Clicking a name shows that app alone. Ticking boxes only changes the form; the Show
+// button then loads them, and it says how many and is greyed out until the ticks differ
+// from what the page shows. Staging apps sit in their own row, hidden until asked for.
 
-// Clicking an app's name shows that app alone.
+function app_boxes(selector) { return [...document.querySelectorAll(selector)]; }
+
 function select_single_app(app_name) {
-  document.querySelectorAll('.app-checkbox').forEach(cb => { cb.checked = false; });
+  app_boxes('.app-checkbox').forEach(cb => { cb.checked = false; });
   const checkbox = document.getElementById(`app_${app_name}`);
   if (checkbox) checkbox.checked = true;
   document.getElementById('select_apps_form').requestSubmit();
 }
 
-function set_apps_checked_state(apps_list, is_checked) {
-  apps_list.forEach(appName => {
-    const checkbox = document.getElementById(`app_${appName}`);
-    if (checkbox) checkbox.checked = is_checked;
-  });
+function update_show_button() {
+  const button = document.getElementById('show_apps_btn');
+  if (!button) return;
+  const ticked = app_boxes('.app-checkbox:checked').map(cb => cb.value);
+  const shown = new Set(CURRENT_APPS);
+  const unchanged = ticked.length === shown.size && ticked.every(app => shown.has(app));
+  button.disabled = unchanged || ticked.length === 0;
+  button.textContent = ticked.length === 1 ? 'Show 1 app' : `Show ${ticked.length} apps`;
 }
 
-function select_all_apps(is_checked) { set_apps_checked_state(ALL_APPS, is_checked); }
-function select_all_prd(is_checked) { set_apps_checked_state(PRD_APPS, is_checked); }
-function select_all_stg(is_checked) { set_apps_checked_state(STG_APPS, is_checked); }
+// "Prod" / "Staging": tick the whole row, or untick it if it is all ticked already.
+function toggle_row(kind) {
+  const boxes = app_boxes(`.app-${kind}`);
+  const all_ticked = boxes.every(cb => cb.checked);
+  boxes.forEach(cb => { cb.checked = !all_ticked; });
+  update_show_button();
+}
+
+// "All" / "None" act on the rows that can be seen.
+function select_visible_apps(is_checked) {
+  app_boxes('.app-checkbox').filter(cb => !cb.closest('tr').hidden)
+    .forEach(cb => { cb.checked = is_checked; });
+  update_show_button();
+}
+
+// Hiding staging also unticks it, so hidden apps are never shown by mistake.
+function toggle_staging() {
+  const row = document.getElementById('staging_row');
+  row.hidden = !row.hidden;
+  if (row.hidden) app_boxes('.app-stg').forEach(cb => { cb.checked = false; });
+  document.getElementById('staging_toggle').textContent = row.hidden ? 'Show staging' : 'Hide staging';
+  update_show_button();
+}
+
+document.addEventListener('change', (event) => {
+  if (event.target.classList.contains('app-checkbox')) update_show_button();
+});
+document.addEventListener('DOMContentLoaded', update_show_button);
 
 // --- Top N tables (By Route / By IP / By User Agent) ---------------------------------
 // The browser remembers which one was open last.

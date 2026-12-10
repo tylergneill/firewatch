@@ -47,13 +47,15 @@
     </header>
 
     <section class="card controls">
-      {# Apps. Clicking a name shows that app alone; ticking boxes and pressing
-         "Apply multiple" shows several. script.js: #select_apps_form, .app-prd, .app-stg #}
+      {# Apps. Clicking a name shows that app alone; ticking boxes and pressing the Show
+         button shows several. Staging apps are a separate row, hidden until asked for
+         (or while one is being shown). script.js: #select_apps_form, #staging_row,
+         #staging_toggle, #show_apps_btn, .app-prd, .app-stg #}
       <form method="get" action="/" id="select_apps_form">
         {{ keep(['apps']) }}
         <table class="app-selector-table">
           <tr>
-            <td class="row-actions"><a href="#" onclick="select_all_prd(true); return false;">All prd</a> / <a href="#" onclick="select_all_prd(false); return false;">Clear</a></td>
+            <td class="row-actions"><a href="#" onclick="toggle_row('prd'); return false;" title="Tick or untick every prod app">Prod</a></td>
             {% for pair in app_pairs %}
             <td>
               <span class="app-chip">
@@ -63,8 +65,8 @@
             </td>
             {% endfor %}
           </tr>
-          <tr>
-            <td class="row-actions"><a href="#" onclick="select_all_stg(true); return false;">All stg</a> / <a href="#" onclick="select_all_stg(false); return false;">Clear</a></td>
+          <tr id="staging_row" {% if not staging_shown %}hidden{% endif %}>
+            <td class="row-actions"><a href="#" onclick="toggle_row('stg'); return false;" title="Tick or untick every staging app">Staging</a></td>
             {% for pair in app_pairs %}
             <td>
               {% if pair.stg %}
@@ -78,8 +80,10 @@
           </tr>
         </table>
         <div class="app-actions">
-          <span><a href="#" onclick="select_all_apps(true); return false;">Select All</a> / <a href="#" onclick="select_all_apps(false); return false;">Clear All</a></span>
-          <button type="submit" class="primary">Apply multiple</button>
+          <button type="submit" class="primary" id="show_apps_btn">Show selected</button>
+          <span><a href="#" onclick="select_visible_apps(true); return false;">All</a> / <a href="#" onclick="select_visible_apps(false); return false;">None</a></span>
+          <a href="#" id="staging_toggle" onclick="toggle_staging(); return false;">{{ 'Hide staging' if staging_shown else 'Show staging' }}</a>
+          <span class="hint">Click a name to see it alone, or tick several and press Show.</span>
         </div>
       </form>
 
@@ -422,9 +426,7 @@
     </main>
 
     <script>
-        const ALL_APPS = {{ all_apps_json|safe }};
-        const PRD_APPS = {{ prd_apps_json|safe }};
-        const STG_APPS = {{ stg_apps_json|safe }};
+        const CURRENT_APPS = {{ selected_apps_json|safe }};  // the apps this page shows
     </script>
     <script src="{{ url_for('static', filename='web/script.js') }}"></script>
   </body>

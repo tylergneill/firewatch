@@ -170,6 +170,7 @@ button.primary {
   font-weight: 600;
 }
 button.primary:hover { filter: brightness(1.08); background: var(--accent); }
+button:disabled, button.primary:disabled { opacity: 0.45; cursor: default; filter: none; }
 input[type="number"] { width: 5.5rem; }
 input[type="date"] { color-scheme: light; }
 body.dark-mode input[type="date"] { color-scheme: dark; }
@@ -210,6 +211,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .app-selector-table td { border: 0; padding: 0; }
 .app-selector-table .row-actions {
   text-align: right;
+  font-weight: 600;
   font-size: 0.8rem;
   white-space: nowrap;
   padding-right: 0.5rem;
@@ -238,6 +240,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
   margin-bottom: 0.9rem;
   border-bottom: 1px solid var(--border);
 }
+.app-actions .hint { margin-left: auto; font-size: 0.8rem; }
 
 /* --- View tabs and filter chips ----------------------------------------------------- */
 
