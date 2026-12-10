@@ -305,6 +305,10 @@ table.data tbody tr:hover { background: var(--row-hover); }
 table.data tfoot td { font-weight: 600; border-top: 2px solid var(--border); border-bottom: 0; }
 table.data .num { text-align: right; font-variant-numeric: tabular-nums; }
 table.data .junk-col { border-left: 3px solid var(--border); }
+/* Top N tables: only as wide as their content, so the count sits next to the name
+   instead of across the page; long routes and user agents wrap instead of being cut. */
+table.data.top-n { width: auto; max-width: 100%; }
+table.data td.long { max-width: 52rem; overflow-wrap: anywhere; }
 table.data .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
 
 /* HTTP status codes, coloured by their first digit. */

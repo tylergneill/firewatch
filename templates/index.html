@@ -293,7 +293,7 @@
         <div id="bottom_view_route" class="bottom_view">
           <h3>By route <span class="text-muted">(top {{ top_n }})</span></h3>
           <div class="table-wrap">
-            <table class="data">
+            <table class="data top-n">
               <thead>
                 <tr>
                   <th>App</th>
@@ -305,7 +305,7 @@
               {% for item in route_counts_list %}
               <tr>
                 <td>{{ item.app }}</td>
-                <td class="mono" title="{{ item.route }}">{{ item.route|truncate(30) }}</td>
+                <td class="mono long">{{ item.route }}</td>
                 <td class="num">{{ item.count|commify }}</td>
               </tr>
               {% endfor %}
@@ -316,7 +316,7 @@
         <div id="bottom_view_ip" class="bottom_view" style="display: none;">
           <h3>By IP <span class="text-muted">(top {{ top_n }})</span></h3>
           <div class="table-wrap">
-            <table class="data">
+            <table class="data top-n">
               <thead>
                 <tr>
                   <th>IP</th>
@@ -353,7 +353,7 @@
         <div id="bottom_view_ua" class="bottom_view" style="display: none;">
           <h3>By user agent <span class="text-muted">(top {{ top_n }})</span></h3>
           <div class="table-wrap">
-            <table class="data">
+            <table class="data top-n">
               <thead>
                 <tr>
                   <th>User agent</th>
@@ -363,7 +363,7 @@
               <tbody>
               {% for ua, count in ua_counts %}
               <tr>
-                <td title="{{ ua }}"><a href="{{ link(ua=ua) }}" title="Filter to this user agent">{{ ua|truncate(30) }}</a></td>
+                <td class="mono long"><a href="{{ link(ua=ua) }}" title="Filter to this user agent">{{ ua }}</a></td>
                 <td class="num">{{ count|commify }}</td>
               </tr>
               {% endfor %}
