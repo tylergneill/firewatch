@@ -115,6 +115,20 @@ class ImporterTest(unittest.TestCase):
             self.assertIn(f"[{when:%d/%b/%Y:%H:%M:%S} +0000]", raw)
         conn.close()
 
+    def test_junk_logs_are_kept_as_counts(self):
+        # A junk log adds counts per day and IP, never rows; a rewritten one is counted afresh.
+        junk = self.data / "app1-app.junk.log"
+        junk.write_text(lines(range(5)) + line(5, ip="5.6.7.8"))
+        self.assertEqual(self.ingest(), 0)
+        conn = sqlite3.connect(self.db_path)
+        counts = lambda: conn.execute(
+            "SELECT ips.ip, j.n FROM junk_log_counts j JOIN ips ON ips.id = j.ip_id ORDER BY ips.ip").fetchall()
+        self.assertEqual(counts(), [("1.2.3.4", 5), ("5.6.7.8", 1)])
+        junk.write_text(line(0) + line(1))  # same first line, shorter: rewritten
+        self.ingest()
+        self.assertEqual(counts(), [("1.2.3.4", 2)])
+        conn.close()
+
     def test_ignored_apps_are_not_imported(self):
         (self.data / "firewatch-app.access.log").write_text(lines(range(5)))
         self.live.write_text(lines(range(3)))

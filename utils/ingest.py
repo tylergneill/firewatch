@@ -53,6 +53,7 @@ from utils import primary_junk_definitions as rules
 #      "skrutable-app.access.log-20251116.gz"
 LOG_NAME_RE = re.compile(r"^(?P<app>.+?)-app\.(?P<source>access|junk)\.log(?P<suffix>.*)$")
 SOURCE_ACCESS, SOURCE_JUNK = 0, 1
+DAY = 86400  # seconds
 
 
 def classify_log_name(name):
@@ -206,10 +207,8 @@ class Ingester:
             value = cache[key] = compute()
         return value
 
-    def junk_label(self, source, app, ip, route, ua, ref, ts):
-        """The junk label for one line (see primary_junk_definitions.py)."""
-        if source == SOURCE_JUNK:
-            return rules.NGINX
+    def junk_label(self, app, ip, route, ua, ref, ts):
+        """The junk label for one access-log line (see primary_junk_definitions.py)."""
         if (self._cached(self._ip_blocked, ip, lambda: rules.is_blocked_ip(ip))
                 or self._cached(self._route_probe, route, lambda: rules.is_junk_probe(route))):
             return rules.PROBE
@@ -279,15 +278,14 @@ class Ingester:
                     THEN {rules.ROBOTS}
                 WHEN ts > (SELECT after FROM stale_uas WHERE id = requests.ua_id) THEN {rules.OLD_BROWSER}
                 ELSE {rules.TRAFFIC}
-            END
-            WHERE junk != {rules.NGINX}""")
+            END""")
         db.set_meta(conn, "rules_fingerprint", current)
         conn.commit()
         for cache in (self._ip_blocked, self._route_probe, self._ua_bot, self._robots, self._ua_stale):
             cache.clear()
         counts = dict(conn.execute("SELECT junk, COUNT(*) FROM requests GROUP BY junk").fetchall())
         log("  now: " + ", ".join(
-            f"{counts.get(code, 0):,} {name}" for code, name in rules.REASONS.items()
+            f"{counts.get(code, 0):,} {name}" for code, name in rules.REASONS.items() if code != rules.NGINX
         ) + f", {counts.get(rules.TRAFFIC, 0):,} real traffic")
 
     # -- scanning --
@@ -364,6 +362,7 @@ class Ingester:
                 # The file is shorter than what we read before: it was rewritten.
                 log(f"  {rel} was rewritten; reading it again from the start.")
                 conn.execute("DELETE FROM requests WHERE file_id = ?", (file_id,))
+                conn.execute("DELETE FROM junk_log_counts WHERE file_id = ?", (file_id,))
                 bytes_read = 0
                 f.seek(0)
             leftover = b""
@@ -387,6 +386,9 @@ class Ingester:
         return stored
 
     def _store_lines(self, block, start_offset, app, app_id, source, file_id):
+        """Store a block of complete lines. Returns how many were stored (or counted)."""
+        if source == SOURCE_JUNK:
+            return self._count_junk_lines(block, app_id, file_id)
         rows = []
         offset = start_offset
         for line in block.split(b"\n")[:-1]:
@@ -398,12 +400,34 @@ class Ingester:
             ts, ip, route, ua, status, req_ms, ref = parsed
             rows.append((
                 ts, app_id, self.ips.id_for(ip), self.routes.id_for(route), self.uas.id_for(ua),
-                status, req_ms, self.junk_label(source, app, ip, route, ua, ref, ts), file_id,
+                status, req_ms, self.junk_label(app, ip, route, ua, ref, ts), file_id,
                 line_offset, line_hash(line), ref,
             ))
         before = self.conn.total_changes
         self.conn.executemany(INSERT_SQL, rows)
         return self.conn.total_changes - before
+
+
+    def _count_junk_lines(self, block, app_id, file_id):
+        """
+        Add a block of nginx junk-log lines to junk_log_counts: one count per day and IP.
+
+        Unlike access-log lines, these are not checked for duplicates in other files
+        (that check needs every line stored). A junk log copied into two files would
+        therefore be counted twice.
+        """
+        counts = {}
+        for line in block.split(b"\n")[:-1]:
+            parsed = parse_line(line.rstrip(b"\r"))
+            if parsed is None:
+                continue
+            key = (parsed[0] // DAY, self.ips.id_for(parsed[1]))
+            counts[key] = counts.get(key, 0) + 1
+        self.conn.executemany(
+            "INSERT INTO junk_log_counts(file_id, app_id, day, ip_id, n) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(file_id, day, ip_id) DO UPDATE SET n = n + excluded.n",
+            ((file_id, app_id, day, ip_id, n) for (day, ip_id), n in counts.items()))
+        return sum(counts.values())
 
 
 # The every-minute passes only print when there's a lot to report (a first import or a

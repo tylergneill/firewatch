@@ -27,12 +27,13 @@ When abusive crawlers are active, access logs inflate and become harder to inter
 - It recognises a file by its first line, not its name, so logrotate renaming `x.log` to `archive/…/x.log-2025-11-14`, compressing it, or copy-truncating it doesn't make it read anything twice. Lines that appear in two files (left over from the old reshard/sync cycle) are counted once.
 - The log files are never changed. Everything Firewatch knows is in the database.
 
-**Junk** has three kinds, kept apart in the database:
-- lines from an Nginx junk log;
-- access-log lines that match the current rules in `utils/primary_junk_definitions.py` (`BLOCKED_CIDRS` and `JUNK_PROBE_PATTERNS`). When you change the rules and restart, the importer relabels the stored requests to match, past ones included;
-- everything else is real traffic.
+**Junk** is either:
+- a line from an Nginx junk log. These are most of all lines, so they are kept only as counts per day and IP: they show in the junk column, the junk chart and the abuse report, but the Logs view can't list them and their routes and user agents aren't kept. Lines repeated across two junk-log files are counted twice;
+- or an access-log line that one of the rules in `utils/primary_junk_definitions.py` catches: probe paths and blocked networks, bot user agents, robots.txt-forbidden paths visited without a link from the same site, and browsers about a year out of date. The Requests view shows how much each rule caught. When you change the rules (or a robots.txt file) and restart, the importer relabels the stored requests to match, past ones included.
 
-**The database** (`utils/db.py`) stores each line as a row of small numbers, with IPs, routes and user agents kept once in lookup tables. It comes to roughly a third to a half of the size of the raw logs, and it lives on the server only, in the mounted cache folder (`static/cache/firewatch.db`). Nothing needs to be downloaded or synced.
+Everything else is real traffic.
+
+**The database** (`utils/db.py`) stores each access-log line as a row of small numbers, with IPs, routes and user agents kept once in lookup tables. On the sample logs it comes to about an eighth of their size; how much it is on the server depends mostly on how big the access logs are. It lives on the server only, in the mounted cache folder (`static/cache/firewatch.db`). Nothing needs to be downloaded or synced. When its layout changes, the importer deletes it and reads every log again.
 
 **The web UI** (`flask_app.py`, `utils/queries.py`) only reads. All of its state (apps, dates, view, filters, Top N, Tail N) is in the URL, so links, bookmarks and reloads always show the same thing. Days are UTC days.
 

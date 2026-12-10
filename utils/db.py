@@ -19,7 +19,12 @@ Tables
   (see ingest.py for why), with how many bytes of it have been read so far.
 - paths: the last size and modification time seen at each path on disk, so a scan can
   skip files that haven't changed without opening them.
-- requests: one row per log line. Columns:
+- junk_log_counts: the nginx junk logs, as counts rather than lines: how many lines
+  each IP had in each junk log file on each day. nginx already called these lines junk,
+  and they are most of all lines, so storing each one would make the database several
+  times bigger for detail nobody looks at. The counts still feed the junk column, the
+  junk charts, the IP filter and the abuse report (utils/analyze.py).
+- requests: one row per access-log line. Columns:
     ts        Unix time of the request (seconds, UTC)
     app_id    which app (prod and stg are separate apps, e.g. "hansel-stg")
     ip_id     client IP
@@ -27,9 +32,9 @@ Tables
     ua_id     user agent (NULL when unknown)
     status    HTTP status code
     req_ms    nginx $request_time in milliseconds (NULL when missing)
-    junk      0 = real traffic, anything else = junk, and why: 1 nginx junk log,
-              2 probe or blocked network, 3 bot, 4 ignored robots.txt, 5 outdated browser
-              (see primary_junk_definitions.py)
+    junk      0 = real traffic, anything else = junk, and why: 2 probe or blocked
+              network, 3 bot, 4 ignored robots.txt, 5 outdated browser (see
+              primary_junk_definitions.py; 1, the nginx junk log, lives in junk_log_counts)
     ref       where the referer pointed: 0 nowhere, 1 the same site, 2 another site
               (kept because the robots.txt rule needs it)
     file_id   which log file the line came from
@@ -100,6 +105,16 @@ CREATE INDEX IF NOT EXISTS requests_traffic ON requests(app_id, ts, status, req_
     WHERE junk = 0;
 CREATE INDEX IF NOT EXISTS requests_ip_ts ON requests(ip_id, ts);
 
+CREATE TABLE IF NOT EXISTS junk_log_counts (
+    file_id INTEGER NOT NULL,
+    app_id  INTEGER NOT NULL,
+    day     INTEGER NOT NULL,              -- days since 1970-01-01 (UTC)
+    ip_id   INTEGER NOT NULL,
+    n       INTEGER NOT NULL,
+    PRIMARY KEY (file_id, day, ip_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS junk_log_app_day ON junk_log_counts(app_id, day, ip_id, n);
+
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -129,7 +144,7 @@ def connect(db_path, readonly=False):
     return conn
 
 
-SCHEMA_VERSION = "2"  # 2: added requests.ref
+SCHEMA_VERSION = "3"  # 2: added requests.ref; 3: junk logs stored as counts
 
 
 def discard_if_old(db_path):

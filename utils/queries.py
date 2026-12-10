@@ -6,7 +6,8 @@ Every function takes a `Scope`, which says which apps, which days and which filt
 
 Junk vs. traffic: rows with junk = 0 are real traffic and feed every table and chart;
 rows with junk > 0 only feed the junk column and the junk chart (and the logs view when
-"include junk" is ticked).
+"include junk" is ticked). The nginx junk logs are kept only as counts per day and IP
+(junk_log_counts), so they add to the junk column and charts but have no lines to show.
 
 Days are UTC days, as in the log timestamps.
 """
@@ -16,7 +17,7 @@ import gzip
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from utils.primary_junk_definitions import REASONS
+from utils.primary_junk_definitions import NGINX, REASONS
 
 DAY = 86400
 _EPOCH = datetime.date(1970, 1, 1)
@@ -76,6 +77,22 @@ class Scope:
                 params.append(self.status)
         return " AND ".join(clauses), params
 
+    def junk_log_where(self):
+        """
+        SQL conditions and parameters for junk_log_counts, or None when a user agent or
+        status filter is set: the junk logs are kept only as counts per day and IP, so
+        those two filters can't be applied to them.
+        """
+        if self.ua or self.status is not None:
+            return None
+        ids = list(self._app_ids.values()) or [-1]
+        clauses = [f"app_id IN ({','.join('?' * len(ids))})", "day >= ?", "day <= ?"]
+        params = ids + [day_start(self.start) // DAY, day_start(self.end) // DAY]
+        if self.ip:
+            clauses.append("ip_id = (SELECT id FROM ips WHERE ip = ?)")
+            params.append(self.ip)
+        return " AND ".join(clauses), params
+
 
 def per_app_per_day(conn, scope, count_junk=True):
     """
@@ -104,6 +121,11 @@ def per_app_per_day(conn, scope, count_junk=True):
     for app_id, d, junk in conn.execute(
             f"SELECT app_id, ts / {DAY} AS d, COUNT(*) FROM requests WHERE {where} GROUP BY app_id, d", params):
         out[names[app_id]].setdefault(day_from_number(d), dict(empty))["junk"] = junk
+    if (junk_log := scope.junk_log_where()):
+        where, params = junk_log
+        for app_id, d, junk in conn.execute(
+                f"SELECT app_id, day, SUM(n) FROM junk_log_counts WHERE {where} GROUP BY app_id, day", params):
+            out[names[app_id]].setdefault(day_from_number(d), dict(empty))["junk"] += junk
     return out
 
 
@@ -119,6 +141,11 @@ def junk_by_reason(conn, scope):
     for app_id, label, count in conn.execute(
             f"SELECT app_id, junk, COUNT(*) FROM requests WHERE {where} GROUP BY app_id, junk", params):
         out[names[app_id]][label] = count
+    if (junk_log := scope.junk_log_where()):
+        where, params = junk_log
+        for app_id, count in conn.execute(
+                f"SELECT app_id, SUM(n) FROM junk_log_counts WHERE {where} GROUP BY app_id", params):
+            out[names[app_id]][NGINX] = count
     return out
 
 
@@ -281,17 +308,21 @@ def known_apps(conn):
 def data_range(conn):
     """The UTC days of the oldest and newest stored requests, or None if there are none.
 
-    One MIN(ts) and one MAX(ts) per app, so each is a single step down the
-    (app_id, ts, junk) index rather than a scan of the whole table.
+    One MIN and one MAX per app in each of requests and junk_log_counts, so each is a
+    single step down an index rather than a scan of a whole table.
     """
     first, last = conn.execute(
         "SELECT MIN((SELECT MIN(ts) FROM requests WHERE app_id = apps.id)),"
         "       MAX((SELECT MAX(ts) FROM requests WHERE app_id = apps.id)) FROM apps"
     ).fetchone()
-    if last is None:
+    first_day, last_day = conn.execute(
+        "SELECT MIN((SELECT MIN(day) FROM junk_log_counts WHERE app_id = apps.id)),"
+        "       MAX((SELECT MAX(day) FROM junk_log_counts WHERE app_id = apps.id)) FROM apps"
+    ).fetchone()
+    days = [ts // DAY for ts in (first, last) if ts is not None] + [d for d in (first_day, last_day) if d is not None]
+    if not days:
         return None
-    day = lambda ts: datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).date()
-    return day(first), day(last)
+    return day_from_number(min(days)), day_from_number(max(days))
 
 
 def ingest_status(conn):

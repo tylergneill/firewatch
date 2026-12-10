@@ -7,9 +7,10 @@ importer is running):
     docker exec firewatch python -m utils.analyze [options]
 
 What it counts, per IP, over everything in the database:
-  total        requests
-  junk probes  requests for routes that match JUNK_PROBE_PATTERNS
-               (utils/primary_junk_definitions.py)
+  total        requests (access logs and nginx junk logs)
+  junk probes  access-log requests for routes that match JUNK_PROBE_PATTERNS
+               (utils/primary_junk_definitions.py); the junk logs are kept only as
+               counts, so their routes can't be checked
   restricted   requests that the app's robots.txt disallows for that user agent
                (robots files live in static/robots/<app>.robots.txt; apps without one
                never count as restricted)
@@ -97,8 +98,8 @@ def per_ip_counts(conn, robots):
                           if not parser.can_fetch(ua or "*", route)))
 
     out = {}
-    for ip, total, probes, restricted, in_junk_log in conn.execute("""
-            SELECT ips.ip, COUNT(*), COUNT(p.route_id), COUNT(x.app_id), MAX(r.junk = 1)
+    for ip, total, probes, restricted in conn.execute("""
+            SELECT ips.ip, COUNT(*), COUNT(p.route_id), COUNT(x.app_id)
             FROM requests r
             JOIN ips ON ips.id = r.ip_id
             LEFT JOIN probe_routes p ON p.route_id = r.route_id
@@ -106,7 +107,15 @@ def per_ip_counts(conn, robots):
                                   AND x.ua_id IS r.ua_id
             GROUP BY r.ip_id"""):
         out[ip] = {"total": total, "junk_probe": probes, "restricted": restricted,
-                   "seen_in_junk_log": bool(in_junk_log)}
+                   "seen_in_junk_log": False}
+    # The junk logs are stored only as counts per IP and day: they add to an IP's total
+    # and mark it as seen there, but say nothing about its routes.
+    for ip, total in conn.execute("""
+            SELECT ips.ip, SUM(j.n) FROM junk_log_counts j JOIN ips ON ips.id = j.ip_id
+            GROUP BY j.ip_id"""):
+        figures = out.setdefault(ip, {"total": 0, "junk_probe": 0, "restricted": 0})
+        figures["total"] += total
+        figures["seen_in_junk_log"] = True
     return out
 
 
