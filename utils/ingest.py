@@ -212,13 +212,15 @@ class Ingester:
         if (self._cached(self._ip_blocked, ip, lambda: rules.is_blocked_ip(ip))
                 or self._cached(self._route_probe, route, lambda: rules.is_junk_probe(route))):
             return rules.PROBE
-        if self._cached(self._ua_bot, ua, lambda: rules.is_bot_ua(ua)):
-            return rules.BOT
-        if ref != rules.REF_SAME_SITE:
-            parser = self.robots.get(base_name(app))
-            if parser and self._cached(self._robots, (app, route, ua),
-                                       lambda: rules.robots_forbid(parser, route, ua)):
-                return rules.ROBOTS
+        label = self._cached(self._ua_bot, ua, lambda: rules.ua_label(ua))
+        if label is not None:
+            return label
+        if ref == rules.REF_SAME_SITE:
+            return rules.TRAFFIC  # someone clicking around the site
+        parser = self.robots.get(base_name(app))
+        if parser and self._cached(self._robots, (app, route, ua),
+                                   lambda: rules.robots_forbid(parser, route, ua)):
+            return rules.ROBOTS
         limit = self._cached(self._ua_stale, ua, lambda: rules.stale_after(ua))
         if limit is not None and ts > limit:
             return rules.OLD_BROWSER
@@ -240,7 +242,7 @@ class Ingester:
         conn.executescript("""
             DROP TABLE IF EXISTS temp.bad_routes; CREATE TEMP TABLE bad_routes(id INTEGER PRIMARY KEY);
             DROP TABLE IF EXISTS temp.bad_ips;    CREATE TEMP TABLE bad_ips(id INTEGER PRIMARY KEY);
-            DROP TABLE IF EXISTS temp.bot_uas;    CREATE TEMP TABLE bot_uas(id INTEGER PRIMARY KEY);
+            DROP TABLE IF EXISTS temp.bot_uas;    CREATE TEMP TABLE bot_uas(id INTEGER PRIMARY KEY, label INTEGER);
             DROP TABLE IF EXISTS temp.stale_uas;  CREATE TEMP TABLE stale_uas(id INTEGER PRIMARY KEY, after INTEGER);
             DROP TABLE IF EXISTS temp.forbidden;
             CREATE TEMP TABLE forbidden(app_id, route_id, ua_id, PRIMARY KEY (app_id, route_id, ua_id));
@@ -252,7 +254,8 @@ class Ingester:
                          ((i,) for i, ip in conn.execute("SELECT id, ip FROM ips").fetchall()
                           if rules.is_blocked_ip(ip)))
         uas = conn.execute("SELECT id, ua FROM uas").fetchall()
-        conn.executemany("INSERT INTO bot_uas VALUES (?)", ((i,) for i, ua in uas if rules.is_bot_ua(ua)))
+        conn.executemany("INSERT INTO bot_uas VALUES (?, ?)",
+                         ((i, label) for i, ua in uas if (label := rules.ua_label(ua)) is not None))
         conn.executemany("INSERT INTO stale_uas VALUES (?, ?)",
                          ((i, after) for i, ua in uas if (after := rules.stale_after(ua)) is not None))
         for app_id, app in conn.execute("SELECT id, name FROM apps").fetchall():
@@ -271,7 +274,8 @@ class Ingester:
             UPDATE requests SET junk = CASE
                 WHEN route_id IN (SELECT id FROM bad_routes) OR ip_id IN (SELECT id FROM bad_ips)
                     THEN {rules.PROBE}
-                WHEN ua_id IN (SELECT id FROM bot_uas) THEN {rules.BOT}
+                WHEN ua_id IN (SELECT id FROM bot_uas) THEN (SELECT label FROM bot_uas WHERE id = ua_id)
+                WHEN ref = {rules.REF_SAME_SITE} THEN {rules.TRAFFIC}
                 WHEN ref != {rules.REF_SAME_SITE} AND EXISTS (
                         SELECT 1 FROM forbidden f WHERE f.app_id = requests.app_id
                         AND f.route_id = requests.route_id AND f.ua_id IS requests.ua_id)

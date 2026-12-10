@@ -152,18 +152,28 @@ class ImporterTest(unittest.TestCase):
             + entry(6, route="/private", ref="https://elsewhere.org/")
             + entry(7, ua=chrome(108))                                  # three years old
             + entry(8, ua="Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 "
-                          "(KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1"))
+                          "(KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1")
+            + entry(9, ua=chrome(109), ref="https://app1.info/page")      # Windows 7, clicking around
+            + entry(10, ua="Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"))
         old_dir = rules.ROBOTS_DIR
         rules.ROBOTS_DIR = robots
         try:
             self.ingest()
+            conn = db.connect(self.db_path)
+            labels = [j for (j,) in conn.execute("SELECT junk FROM requests ORDER BY ts")]
+            # Relabelling after a rule change must give the same labels as reading afresh.
+            db.set_meta(conn, "rules_fingerprint", "old")
+            conn.execute("UPDATE requests SET junk = 0")
+            conn.commit()
+            Ingester(conn, self.data).run_once()
+            relabelled = [j for (j,) in conn.execute("SELECT junk FROM requests ORDER BY ts")]
+            conn.close()
         finally:
             rules.ROBOTS_DIR = old_dir
-        conn = sqlite3.connect(self.db_path)
-        labels = [j for (j,) in conn.execute("SELECT junk FROM requests ORDER BY ts")]
-        conn.close()
+        self.assertEqual(relabelled, labels)
         self.assertEqual(labels, [rules.TRAFFIC, rules.BOT, rules.BOT, rules.ROBOTS, rules.TRAFFIC,
-                                  rules.ROBOTS, rules.OLD_BROWSER, rules.OLD_BROWSER])
+                                  rules.ROBOTS, rules.OLD_BROWSER, rules.OLD_BROWSER, rules.TRAFFIC,
+                                  rules.SEARCH_ENGINE])
 
     def test_relabelling_matches_labelling_on_import(self):
         # Change the rules after import: the stored labels must come out the same as if the

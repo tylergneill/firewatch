@@ -2,20 +2,28 @@
 The junk rules: which requests count as junk, meaning they weren't made by a person
 using one of the apps.
 
-Each request gets one label (the requests.junk column), the first of these that fits:
+Each request gets one label (the requests.junk column), the first of these that fits,
+in this order:
 
   1 NGINX         nginx already sent the line to the app's junk log
   2 PROBE         a path only scanners ask for (.env, .git, .php, ...), or an IP inside
                   one of the networks we have decided to block
-  3 BOT           the user agent says it's a bot, crawler or script (Googlebot,
-                  SERankingBacklinksBot, python-requests, curl, ...), or is empty
+  6 SEARCH_ENGINE the user agent names a search engine's crawler (Googlebot, Bingbot,
+                  ...). Kept apart from other bots so you can see whether the search
+                  engines reach the apps. The user agent isn't checked against the
+                  search engine's own addresses, so a fake Googlebot counts here too.
+  3 BOT           the user agent says it's any other bot, crawler or script
+                  (SERankingBacklinksBot, python-requests, curl, ...), or is empty
   4 ROBOTS        a path the app's robots.txt forbids, requested without a referer from
                   the same site. A person reaches such a page by clicking a link on the
                   site, which sends one; a crawler that ignores robots.txt doesn't.
   5 OLD_BROWSER   a browser version about a year or more out of date at the time of the
-                  request. Chrome, Edge and Firefox update themselves, so almost no
-                  person runs a year-old version; scrapers copy old user agent strings
-                  and keep them for years.
+                  request, requested without a referer from the same site. Chrome, Edge
+                  and Firefox update themselves, so few people run a year-old version;
+                  scrapers copy old user agent strings and keep them for years. Some
+                  people do, though (Chrome 109 is the last for Windows 7, and Android
+                  in-app browsers lag behind), and a person clicking around the site
+                  sends a same-site referer, so those requests stay traffic.
 
 Changing a rule here (or a robots file in static/robots) is all it takes. The ingester
 notices that the rules changed (it keeps a fingerprint of them in the database) and
@@ -34,12 +42,13 @@ from urllib.robotparser import RobotFileParser
 
 # --- The labels -----------------------------------------------------------------------
 
-TRAFFIC, NGINX, PROBE, BOT, ROBOTS, OLD_BROWSER = 0, 1, 2, 3, 4, 5
+TRAFFIC, NGINX, PROBE, BOT, ROBOTS, OLD_BROWSER, SEARCH_ENGINE = 0, 1, 2, 3, 4, 5, 6
 
 # Short names, for the page and the logs view.
 REASONS = {
     NGINX: "nginx junk log",
     PROBE: "probes",
+    SEARCH_ENGINE: "search engines",
     BOT: "bots",
     ROBOTS: "ignored robots.txt",
     OLD_BROWSER: "outdated browsers",
@@ -109,6 +118,22 @@ NOT_BOT_UA_PATTERNS = [r"cubot"]
 
 BOT_UA_REGEX = re.compile("|".join(BOT_UA_PATTERNS), re.IGNORECASE)
 NOT_BOT_UA_REGEX = re.compile("|".join(NOT_BOT_UA_PATTERNS), re.IGNORECASE)
+
+
+# Search engines' crawlers, by the names in their user agents.
+SEARCH_ENGINE_UA_PATTERNS = [
+    r"googlebot", r"google-inspectiontool", r"storebot-google", r"adsbot-google",
+    r"bingbot", r"bingpreview", r"msnbot", r"duckduckbot", r"applebot", r"yandex(bot|\.com/bots)",
+    r"baiduspider", r"petalbot", r"qwantbot", r"seznambot", r"yeti/",  # Yeti: Naver
+]
+SEARCH_ENGINE_UA_REGEX = re.compile("|".join(SEARCH_ENGINE_UA_PATTERNS), re.IGNORECASE)
+
+
+def ua_label(ua):
+    """SEARCH_ENGINE or BOT for a crawler's or script's user agent, else None."""
+    if ua is not None and SEARCH_ENGINE_UA_REGEX.search(ua):
+        return SEARCH_ENGINE
+    return BOT if is_bot_ua(ua) else None
 
 
 def is_bot_ua(ua) -> bool:
@@ -231,7 +256,8 @@ def rules_fingerprint(robots_texts=None) -> str:
     if robots_texts is None:
         robots_texts = load_robots()[1]
     text = repr((
-        BLOCKED_CIDRS, JUNK_PROBE_PATTERNS, BOT_UA_PATTERNS, NOT_BOT_UA_PATTERNS, robots_texts,
+        BLOCKED_CIDRS, JUNK_PROBE_PATTERNS, SEARCH_ENGINE_UA_PATTERNS, BOT_UA_PATTERNS,
+        NOT_BOT_UA_PATTERNS, robots_texts, "old browsers only without same-site referer",
         RELEASE_DAYS, CHROME_ANCHOR, FIREFOX_ANCHOR, SLACK_RELEASES, sorted(FIREFOX_ESR), SAFARI_MIN,
     ))
     return hashlib.sha1(text.encode()).hexdigest()[:16]

@@ -29,7 +29,7 @@ When abusive crawlers are active, access logs inflate and become harder to inter
 
 **Junk** is either:
 - a line from an Nginx junk log. These are most of all lines, so they are kept only as counts per day and IP: they show in the junk column, the junk chart and the abuse report, but the Logs view can't list them and their routes and user agents aren't kept. Lines repeated across two junk-log files are counted twice;
-- or an access-log line that one of the rules in `utils/primary_junk_definitions.py` catches: probe paths and blocked networks, bot user agents, robots.txt-forbidden paths visited without a link from the same site, and browsers about a year out of date. The Requests view shows how much each rule caught. When you change the rules (or a robots.txt file) and restart, the importer relabels the stored requests to match, past ones included.
+- or an access-log line that one of the rules in `utils/primary_junk_definitions.py` catches: probe paths and blocked networks, search engines' crawlers (counted on their own, so you can see whether they reach the apps), other bot user agents, and robots.txt-forbidden paths or browsers about a year out of date, both only when visited without a link from the same site. The Requests view shows how much each rule caught. When you change the rules (or a robots.txt file) and restart, the importer relabels the stored requests to match, past ones included.
 
 Everything else is real traffic.
 

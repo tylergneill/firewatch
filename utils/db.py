@@ -33,7 +33,8 @@ Tables
     status    HTTP status code
     req_ms    nginx $request_time in milliseconds (NULL when missing)
     junk      0 = real traffic, anything else = junk, and why: 2 probe or blocked
-              network, 3 bot, 4 ignored robots.txt, 5 outdated browser (see
+              network, 3 bot, 4 ignored robots.txt, 5 outdated browser, 6 search
+              engine (see
               primary_junk_definitions.py; 1, the nginx junk log, lives in junk_log_counts)
     ref       where the referer pointed: 0 nowhere, 1 the same site, 2 another site
               (kept because the robots.txt rule needs it)
