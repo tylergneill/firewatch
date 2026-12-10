@@ -99,6 +99,26 @@ def open_db():
         return None
 
 
+# Apps whose name ends in "-stg" or "-dev" are staging or dev copies of a prod app. They
+# sit in their own rows of the app selector, hidden until asked for, and are never
+# selected by default.
+EXTRA_KINDS = [("stg", "Staging"), ("dev", "Dev")]
+
+
+def app_kind(name):
+    """'stg' or 'dev' for a staging or dev app, 'prd' for anything else."""
+    for kind, _label in EXTRA_KINDS:
+        if name.endswith(f"-{kind}"):
+            return kind
+    return "prd"
+
+
+def base_name(name):
+    """The prod app a staging or dev app belongs to: 'hansel-dev' -> 'hansel'."""
+    kind = app_kind(name)
+    return name if kind == "prd" else name[: -len(kind) - 1]
+
+
 @app.route("/")
 def index():
     args = request.args
@@ -115,8 +135,7 @@ def index():
     all_apps = list(CONFIGURED_APPS) + [
         a for a in seen_apps if a not in CONFIGURED_APPS and a not in IGNORED_APPS
     ]
-    prod_apps = sorted(a for a in all_apps if not a.endswith("-stg"))
-    stg_apps = sorted(a for a in all_apps if a.endswith("-stg"))
+    prod_apps = sorted(a for a in all_apps if app_kind(a) == "prd")
 
     # Apps come either from the selector's checkboxes (apps=a&apps=b) or from links (apps=a,b).
     asked = [a for value in args.getlist("apps") for a in value.split(",")]
@@ -156,16 +175,27 @@ def index():
         merged = {**state, **changes}
         return "/?" + urlencode({k: v for k, v in merged.items() if v not in (None, "")})
 
-    # Pairs of prod/stg apps for the selector table.
-    app_pairs = [{"prd": p, "stg": f"{p}-stg" if f"{p}-stg" in stg_apps else None} for p in prod_apps]
+    # The selector table: one column per app, one row per kind (prod first, then the
+    # kinds in EXTRA_KINDS that have any apps). Each cell holds that app's name for that
+    # kind, or None where it has none (e.g. splitter-server has no staging).
+    bases = sorted({base_name(a) for a in all_apps})
+    app_rows = [
+        {"kind": kind, "label": label,
+         "cells": [(b if kind == "prd" else f"{b}-{kind}") if (b if kind == "prd" else f"{b}-{kind}") in all_apps else None
+                   for b in bases]}
+        for kind, label in [("prd", "Prod"), *EXTRA_KINDS]
+    ]
+    app_rows = [row for row in app_rows if any(row["cells"])]
 
     days = [start + datetime.timedelta(days=i) for i in range((end - start).days + 1)]
     context = dict(
         app_version=APP_VERSION, link=link, hidden_state=state,
         start_date=start.isoformat(), end_date=end.isoformat(),
         quick_dates=quick_date_links(link, start, end, today),
-        app_pairs=app_pairs, selected_apps=selected,
-        staging_shown=any(a in stg_apps for a in selected), selected_apps_json=json.dumps(selected),
+        app_rows=app_rows, selected_apps=selected,
+        extras_label=" & ".join(label.lower() for kind, label in EXTRA_KINDS
+                                 if any(row["kind"] == kind for row in app_rows)),
+        extras_shown=any(app_kind(a) != "prd" for a in selected), selected_apps_json=json.dumps(selected),
         view_mode=view_mode, top_n=top_n, num_lines=num_lines,
         filter_ip=filter_ip, filter_ua=filter_ua, filter_status=filter_status, include_junk=include_junk,
         http_status_codes=HTTP_STATUS_CODES, percentiles_to_calculate=PERCENTILES,

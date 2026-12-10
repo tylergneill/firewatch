@@ -187,8 +187,14 @@ class PageTest(unittest.TestCase):
         self.assertNotIn("No data after", page)
 
     def test_staging_row_is_hidden_unless_a_staging_app_is_shown(self):
-        self.assertIn('<tr id="staging_row" hidden>', self.get(self.base))
-        self.assertIn('<tr id="staging_row" >', self.get("apps=hansel-stg&start_date=2025-11-14"))
+        self.assertIn('<tr class="extra-row" hidden>', self.get(self.base))
+        self.assertNotIn('<tr class="extra-row" hidden>', self.get("apps=hansel-stg&start_date=2025-11-14"))
+
+    def test_dev_apps_are_not_prod(self):
+        from flask_app import app_kind, base_name
+        self.assertEqual((app_kind("skrutable-dev"), base_name("skrutable-dev")), ("dev", "skrutable"))
+        self.assertEqual((app_kind("hansel-stg"), base_name("hansel-stg")), ("stg", "hansel"))
+        self.assertEqual((app_kind("splitter-server"), base_name("splitter-server")), ("prd", "splitter-server"))
 
     def test_logs_are_capped(self):
         page = self.get(f"view_mode=logs&num_lines=5&{self.base}")

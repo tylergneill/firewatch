@@ -56,7 +56,7 @@ function update_show_button() {
   button.textContent = ticked.length === 1 ? 'Show 1 app' : `Show ${ticked.length} apps`;
 }
 
-// "Prod" / "Staging": tick the whole row, or untick it if it is all ticked already.
+// "Prod" / "Staging" / "Dev": tick the whole row, or untick it if it is all ticked already.
 function toggle_row(kind) {
   const boxes = app_boxes(`.app-${kind}`);
   const all_ticked = boxes.every(cb => cb.checked);
@@ -71,12 +71,16 @@ function select_visible_apps(is_checked) {
   update_show_button();
 }
 
-// Hiding staging also unticks it, so hidden apps are never shown by mistake.
-function toggle_staging() {
-  const row = document.getElementById('staging_row');
-  row.hidden = !row.hidden;
-  if (row.hidden) app_boxes('.app-stg').forEach(cb => { cb.checked = false; });
-  document.getElementById('staging_toggle').textContent = row.hidden ? 'Show staging' : 'Hide staging';
+// "Show staging & dev" reveals the staging and dev rows together. Hiding them also
+// unticks them, so hidden apps are never shown by mistake.
+function toggle_extras() {
+  const rows = document.querySelectorAll('.extra-row');
+  if (rows.length === 0) return;
+  const hide = !rows[0].hidden;
+  rows.forEach(row => { row.hidden = hide; });
+  if (hide) app_boxes('.app-extra').forEach(cb => { cb.checked = false; });
+  const toggle = document.getElementById('extras_toggle');
+  toggle.textContent = (hide ? 'Show ' : 'Hide ') + toggle.dataset.label;
   update_show_button();
 }
 

@@ -51,41 +51,35 @@
 
     <section class="card controls">
       {# Apps. Clicking a name shows that app alone; ticking boxes and pressing the Show
-         button shows several. Staging apps are a separate row, hidden until asked for
-         (or while one is being shown). script.js: #select_apps_form, #staging_row,
-         #staging_toggle, #show_apps_btn, .app-prd, .app-stg #}
+         button shows several. Staging and dev apps have rows of their own, hidden until
+         asked for (or while one is being shown). script.js: #select_apps_form, .extra-row,
+         #extras_toggle, #show_apps_btn, .app-prd, .app-stg, .app-dev, .app-extra #}
       <form method="get" action="/" id="select_apps_form">
         {{ keep(['apps']) }}
         <table class="app-selector-table">
-          <tr>
-            <td class="row-actions"><a href="#" onclick="toggle_row('prd'); return false;" title="Tick or untick every prod app">Prod</a></td>
-            {% for pair in app_pairs %}
+          {% for row in app_rows %}
+          {% set extra = row.kind != 'prd' %}
+          <tr {% if extra %}class="extra-row" {% if not extras_shown %}hidden{% endif %}{% endif %}>
+            <td class="row-actions"><a href="#" onclick="toggle_row('{{ row.kind }}'); return false;" title="Tick or untick every {{ row.label|lower }} app">{{ row.label }}</a></td>
+            {% for name in row.cells %}
             <td>
+              {% if name %}
               <span class="app-chip">
-                <input class="app-checkbox app-prd" type="checkbox" name="apps" value="{{ pair.prd }}" id="app_{{ pair.prd }}" {% if pair.prd in selected_apps %}checked{% endif %}>
-                <label for="app_{{ pair.prd }}" title="Show only {{ pair.prd }}" onclick="select_single_app('{{ pair.prd }}'); return false;">{{ pair.prd }}</label>
-              </span>
-            </td>
-            {% endfor %}
-          </tr>
-          <tr id="staging_row" {% if not staging_shown %}hidden{% endif %}>
-            <td class="row-actions"><a href="#" onclick="toggle_row('stg'); return false;" title="Tick or untick every staging app">Staging</a></td>
-            {% for pair in app_pairs %}
-            <td>
-              {% if pair.stg %}
-              <span class="app-chip">
-                <input class="app-checkbox app-stg" type="checkbox" name="apps" value="{{ pair.stg }}" id="app_{{ pair.stg }}" {% if pair.stg in selected_apps %}checked{% endif %}>
-                <label for="app_{{ pair.stg }}" title="Show only {{ pair.stg }}" onclick="select_single_app('{{ pair.stg }}'); return false;">{{ pair.stg }}</label>
+                <input class="app-checkbox app-{{ row.kind }}{% if extra %} app-extra{% endif %}" type="checkbox" name="apps" value="{{ name }}" id="app_{{ name }}" {% if name in selected_apps %}checked{% endif %}>
+                <label for="app_{{ name }}" title="Show only {{ name }}" onclick="select_single_app('{{ name }}'); return false;">{{ name }}</label>
               </span>
               {% endif %}
             </td>
             {% endfor %}
           </tr>
+          {% endfor %}
         </table>
         <div class="app-actions">
           <button type="submit" class="primary" id="show_apps_btn">Show selected</button>
           <span><a href="#" onclick="select_visible_apps(true); return false;">All</a> / <a href="#" onclick="select_visible_apps(false); return false;">None</a></span>
-          <a href="#" id="staging_toggle" onclick="toggle_staging(); return false;">{{ 'Hide staging' if staging_shown else 'Show staging' }}</a>
+          {% if extras_label %}
+          <a href="#" id="extras_toggle" data-label="{{ extras_label }}" onclick="toggle_extras(); return false;">{{ 'Hide ' if extras_shown else 'Show ' }}{{ extras_label }}</a>
+          {% endif %}
           <span class="hint">Click a name to see it alone, or tick several and press Show.</span>
         </div>
       </form>
