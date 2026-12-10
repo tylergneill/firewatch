@@ -247,8 +247,12 @@ class Ingester:
             DROP TABLE IF EXISTS temp.bot_uas;    CREATE TEMP TABLE bot_uas(id INTEGER PRIMARY KEY, label INTEGER);
             DROP TABLE IF EXISTS temp.stale_uas;  CREATE TEMP TABLE stale_uas(id INTEGER PRIMARY KEY, after INTEGER);
             DROP TABLE IF EXISTS temp.forbidden;
-            CREATE TEMP TABLE forbidden(app_id, route_id, ua_id, PRIMARY KEY (app_id, route_id, ua_id));
+            CREATE TEMP TABLE forbidden(app_id INTEGER, route_id INTEGER, ua_id INTEGER,
+                                        PRIMARY KEY (app_id, route_id, ua_id));
         """)
+        # forbidden's columns need the INTEGER type, like requests' columns. Without it,
+        # SQLite can't use forbidden's key to match them and scans the whole table for
+        # every request, which on millions of requests never finishes.
         conn.executemany("INSERT INTO bad_routes VALUES (?)",
                          ((i,) for i, r in conn.execute("SELECT id, route FROM routes").fetchall()
                           if rules.is_junk_probe(r)))
