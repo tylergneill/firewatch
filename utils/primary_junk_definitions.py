@@ -63,7 +63,6 @@ BLOCKED_CIDRS = [
     "8.160.0.0/16",
     "47.82.0.0/16",
     "47.79.51.0/24",
-    "66.249.75.0/24",
 ]
 
 # Paths that only scanners and probes ask for.
