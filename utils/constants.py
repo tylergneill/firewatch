@@ -9,14 +9,13 @@ DB_PATH = pathlib.Path(os.environ.get("FIREWATCH_DB_PATH", "static/cache/firewat
 GEOIP_DATABASE_PATH = os.environ.get("GEOIP_DATABASE_PATH", "../firewatch-data-geoip-db/GeoLite2-City.mmdb")
 
 # Apps shown in the selector, in this order. Apps found in the logs but missing here are
-# shown too, after these.
+# shown too, after these, unless they are in IGNORED_APPS.
 app_names = [
     "skrutable",
     "splitter-server",
     "vatayana",
     "panditya",
     "hansel",
-    "firewatch",
     "kalpataru-grove",
 ]
 app_names += [
@@ -24,6 +23,10 @@ app_names += [
     for app_name in app_names
     if app_name != "splitter-server"
 ]
+
+# Apps whose logs are never imported or shown. Firewatch's own traffic is mostly its
+# owner looking at it, so it would only clutter the picker and the database.
+IGNORED_APPS = {"firewatch", "firewatch-stg"}
 
 HTTP_STATUS_CODES = {
     '200': 'OK',

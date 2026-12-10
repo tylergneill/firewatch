@@ -10,8 +10,8 @@ same thing, whichever gunicorn worker answers.
 
 URL parameters
 --------------
-apps        comma-separated app names (default: all prod apps except firewatch and
-            kalpataru-grove)
+apps        comma-separated app names (default: all prod apps except kalpataru-grove;
+            the apps in IGNORED_APPS are never shown)
 start_date  first day, YYYY-MM-DD, UTC (default: today; at most MAX_DAYS before end_date)
 end_date    last day, YYYY-MM-DD, UTC (default: today)
 view_mode   uptime | requests | logs (default: uptime)
@@ -31,14 +31,14 @@ from urllib.parse import urlencode
 from flask import Flask, render_template, request
 
 from utils import queries
-from utils.constants import DB_PATH, HTTP_STATUS_CODES, LOG_FILE_PATH, app_names as CONFIGURED_APPS
+from utils.constants import DB_PATH, HTTP_STATUS_CODES, IGNORED_APPS, LOG_FILE_PATH, app_names as CONFIGURED_APPS
 from utils.geo import geo_for_ip
 from utils.queries import Scope
 
 app = Flask(__name__)
 app.debug = os.environ.get("FLASK_DEBUG") == "1"
 
-NOT_DEFAULT = {"firewatch", "kalpataru-grove"}
+NOT_DEFAULT = {"kalpataru-grove"}
 PERCENTILES = [50, 75, 90, 95, 99]
 MAX_DAYS = 3 * 366  # longest date range a page will show
 STALE_DAYS = 31  # longest range opened on when there's no data for today (see index())
@@ -111,7 +111,11 @@ def index():
     except sqlite3.OperationalError:  # the ingester has created the file but not the tables yet
         conn.close()
         conn, seen_apps = None, []
-    all_apps = list(CONFIGURED_APPS) + [a for a in seen_apps if a not in CONFIGURED_APPS]
+    # IGNORED_APPS are filtered here too, in case a database still holds their rows from
+    # before they were ignored.
+    all_apps = list(CONFIGURED_APPS) + [
+        a for a in seen_apps if a not in CONFIGURED_APPS and a not in IGNORED_APPS
+    ]
     prod_apps = sorted(a for a in all_apps if not a.endswith("-stg"))
     stg_apps = sorted(a for a in all_apps if a.endswith("-stg"))
     default_apps = [a for a in prod_apps if a not in NOT_DEFAULT]

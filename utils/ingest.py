@@ -44,7 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from utils import db
-from utils.constants import DB_PATH, LOG_FILE_PATH
+from utils.constants import DB_PATH, IGNORED_APPS, LOG_FILE_PATH
 from utils.primary_junk_definitions import (
     is_blocked_ip,
     is_junk_probe,
@@ -60,9 +60,10 @@ SOURCE_ACCESS, SOURCE_JUNK = 0, 1
 
 
 def classify_log_name(name):
-    """Return (app, source, suffix) for a log file name, or None for anything else."""
+    """Return (app, source, suffix) for a log file name, or None for anything else,
+    including the logs of apps in IGNORED_APPS."""
     m = LOG_NAME_RE.match(name)
-    if not m:
+    if not m or m.group("app") in IGNORED_APPS:
         return None
     suffix = m.group("suffix")
     if suffix and suffix[0] not in "-.":

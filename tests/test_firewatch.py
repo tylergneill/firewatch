@@ -115,6 +115,11 @@ class ImporterTest(unittest.TestCase):
             self.assertIn(f"[{when:%d/%b/%Y:%H:%M:%S} +0000]", raw)
         conn.close()
 
+    def test_ignored_apps_are_not_imported(self):
+        (self.data / "firewatch-app.access.log").write_text(lines(range(5)))
+        self.live.write_text(lines(range(3)))
+        self.assertEqual(self.ingest(), 3)
+
     def test_junk_rules_label_access_lines(self):
         self.live.write_text(line(1) + line(2, route="/.env") + line(3, route="/wp-login.php"))
         self.ingest()
