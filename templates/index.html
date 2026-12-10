@@ -26,6 +26,9 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   </head>
   <body>
+    {# Dark mode goes on before anything is drawn, so the page doesn't flash light first
+       and the charts pick up the dark colours. script.js keeps the switch in step. #}
+    <script>if (localStorage.getItem('dark-mode') === 'true') document.body.classList.add('dark-mode');</script>
     <header class="topbar">
       <h1><a href="/">🔥 firewatch</a></h1>
       <span class="version">{{ app_version }}</span>

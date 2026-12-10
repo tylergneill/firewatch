@@ -242,9 +242,7 @@ function toggle_dark_mode() {
   document.dispatchEvent(new Event('firewatch:theme'));  // charts redraw in the new colours
 }
 
+// The page itself turns dark mode on at the top of <body>; here the switch follows it.
 document.addEventListener('DOMContentLoaded', () => {
-  if (localStorage.getItem('dark-mode') === 'true') {
-    document.body.classList.add('dark-mode');
-    document.getElementById('checkbox').checked = true;
-  }
+  document.getElementById('checkbox').checked = document.body.classList.contains('dark-mode');
 });
