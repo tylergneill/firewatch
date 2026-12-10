@@ -53,3 +53,6 @@ venv*/
 
 # macOS
 .DS_Store
+
+# Firewatch database (built by the importer from the logs)
+static/cache/*.db*

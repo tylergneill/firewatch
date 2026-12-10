@@ -1,10 +1,15 @@
 import pathlib
 import os
 
-LOG_FILE_PATH = pathlib.Path("static/data")
+# Where the nginx logs are (the container mounts /var/log/nginx here).
+LOG_FILE_PATH = pathlib.Path(os.environ.get("FIREWATCH_DATA_DIR", "static/data"))
+# The Firewatch database (the container mounts a host folder at static/cache so it survives redeploys).
+DB_PATH = pathlib.Path(os.environ.get("FIREWATCH_DB_PATH", "static/cache/firewatch.db"))
 # The path to the GeoLite2-City.mmdb file. This path should be mounted as a volume.
 GEOIP_DATABASE_PATH = os.environ.get("GEOIP_DATABASE_PATH", "../firewatch-data-geoip-db/GeoLite2-City.mmdb")
 
+# Apps shown in the selector, in this order. Apps found in the logs but missing here are
+# shown too, after these.
 app_names = [
     "skrutable",
     "splitter-server",

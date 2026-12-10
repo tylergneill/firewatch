@@ -1,7 +1,22 @@
+"""
+The junk rules: requests that count as junk even when they reached an app.
+
+Nginx already fast-fails the most obvious probes (they land in the junk logs). These rules
+catch what still gets through to the access logs: probe-like paths, and whole networks
+we have decided to block.
+
+Changing a rule here is all it takes. The ingester notices that the rules changed
+(it keeps a fingerprint of them in the database) and relabels every stored request
+against the new rules, in place. No log file is ever rewritten.
+
+Matching is done on the route, which is the request path without its query string.
+"""
+
+import hashlib
 import ipaddress
 import re
 
-# --- Configuration ---
+# Networks whose traffic is treated as junk.
 BLOCKED_CIDRS = [
     "146.174.0.0/16",
     "202.76.0.0/16",
@@ -11,11 +26,7 @@ BLOCKED_CIDRS = [
     "66.249.75.0/24",
 ]
 
-# --- Pre-compile networks for performance ---
-BLOCKED_NETWORKS = [ipaddress.ip_network(cidr) for cidr in BLOCKED_CIDRS]
-
-
-# --- New Configuration for Junk Probes ---
+# Paths that only scanners and probes ask for.
 JUNK_PROBE_PATTERNS = [
     r"\.git(/|$)",
     r"(^|/)\.env",
@@ -24,15 +35,27 @@ JUNK_PROBE_PATTERNS = [
     r"/cgi-bin/",
 ]
 
-# --- Pre-compile junk regexes for performance ---
+BLOCKED_NETWORKS = [ipaddress.ip_network(cidr) for cidr in BLOCKED_CIDRS]
 JUNK_PROBE_REGEXES = [re.compile(p, re.IGNORECASE) for p in JUNK_PROBE_PATTERNS]
 
 
-def is_junk_probe(uri_str: str) -> bool:
-    """Checks if a given request URI is a junk/security probe."""
-    if not uri_str:
+def is_junk_probe(route: str) -> bool:
+    """True if the route looks like a security probe."""
+    if not route:
         return False
-    for regex in JUNK_PROBE_REGEXES:
-        if regex.search(uri_str):
-            return True
-    return False
+    return any(regex.search(route) for regex in JUNK_PROBE_REGEXES)
+
+
+def is_blocked_ip(ip_str: str) -> bool:
+    """True if the IP falls inside one of the blocked networks."""
+    try:
+        ip_addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(ip_addr in network for network in BLOCKED_NETWORKS)
+
+
+def rules_fingerprint() -> str:
+    """A short hash of the current rules, so the ingester can tell when they change."""
+    text = repr((BLOCKED_CIDRS, JUNK_PROBE_PATTERNS))
+    return hashlib.sha1(text.encode()).hexdigest()[:16]

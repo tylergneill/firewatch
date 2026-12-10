@@ -1,0 +1,180 @@
+"""
+Tests for the importer and the web page.
+
+Run with:  make test   (or: python -m unittest discover tests)
+
+The importer tests build small logs in a temporary folder and walk them through what
+logrotate does to files on the server (appends, half-written lines, renaming, gzip,
+copytruncate, rewrites), checking after each step that every line is counted once.
+The page tests import the sample logs in static/data and render every view.
+"""
+
+import datetime
+import gzip
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from utils import db
+from utils.ingest import Ingester
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def line(i, ip="1.2.3.4", route="/x"):
+    """One access-log line; i makes it unique (it sets the time and query string)."""
+    return (f'a.info 443 {ip} - - [14/Nov/2025:00:{i // 60 % 60:02d}:{i % 60:02d} +0000] '
+            f'"GET {route}?q={i} HTTP/1.1" 200 12 "-" "UA {i % 3}" 0.0{i % 10}\n')
+
+
+def lines(numbers):
+    return "".join(line(i) for i in numbers)
+
+
+class ImporterTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.data = self.tmp / "data"
+        (self.data / "app1-archive" / "access").mkdir(parents=True)
+        self.live = self.data / "app1-app.access.log"
+        self.archive = self.data / "app1-archive" / "access"
+        self.db_path = self.tmp / "firewatch.db"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def ingest(self):
+        """Run one importer pass and return how many requests the database holds."""
+        conn = db.connect(self.db_path)
+        Ingester(conn, self.data).run_once()
+        count = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+        conn.close()
+        return count
+
+    def test_appends_and_half_written_lines(self):
+        self.live.write_text(lines(range(100)))
+        self.assertEqual(self.ingest(), 100)
+        with self.live.open("a") as f:
+            f.write(lines(range(100, 150)))
+            f.write(line(150)[:20])           # nginx mid-write
+        self.assertEqual(self.ingest(), 150)
+        with self.live.open("a") as f:
+            f.write(line(150)[20:])
+        self.assertEqual(self.ingest(), 151)
+
+    def test_rename_then_gzip(self):
+        self.live.write_text(lines(range(10)))
+        self.assertEqual(self.ingest(), 10)
+        rotated = self.archive / "app1-app.access.log-2025-11-14"
+        os.rename(self.live, rotated)
+        with rotated.open("a") as f:           # nginx still writing to the old file
+            f.write(line(10))
+        self.live.write_text(lines(range(20, 25)))
+        self.assertEqual(self.ingest(), 16)
+        with rotated.open("rb") as src, gzip.open(f"{rotated}.gz", "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        rotated.unlink()
+        self.assertEqual(self.ingest(), 16)
+
+    def test_copytruncate(self):
+        self.live.write_text(lines(range(10)))
+        self.assertEqual(self.ingest(), 10)
+        shutil.copy(self.live, self.archive / "app1-app.access.log-2025-11-14")
+        self.live.write_text("")
+        self.assertEqual(self.ingest(), 10)
+        self.live.write_text(line(50))
+        self.assertEqual(self.ingest(), 11)
+
+    def test_same_lines_in_two_files_count_once(self):
+        self.live.write_text(lines(range(10)))
+        (self.archive / "app1-app.access.log-old-copy").write_text(line(5) + line(6) + line(99))
+        self.assertEqual(self.ingest(), 11)
+
+    def test_rewritten_file_is_read_again(self):
+        archived = self.archive / "app1-app.access.log-2025-11-14"
+        archived.write_text(lines(range(10)))
+        self.assertEqual(self.ingest(), 10)
+        archived.write_text(line(0) + line(1))  # same first line, now shorter
+        self.assertEqual(self.ingest(), 2)
+
+    def test_offsets_point_at_the_original_lines(self):
+        self.live.write_text(lines(range(30)))
+        self.ingest()
+        conn = sqlite3.connect(self.db_path)
+        for path, offset, ts in conn.execute(
+                "SELECT files.path, offset, ts FROM requests JOIN files ON files.id = file_id"):
+            with open(self.data / path, "rb") as f:
+                f.seek(offset)
+                raw = f.readline().decode()
+            when = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+            self.assertIn(f"[{when:%d/%b/%Y:%H:%M:%S} +0000]", raw)
+        conn.close()
+
+    def test_junk_rules_label_access_lines(self):
+        self.live.write_text(line(1) + line(2, route="/.env") + line(3, route="/wp-login.php"))
+        self.ingest()
+        conn = sqlite3.connect(self.db_path)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM requests WHERE junk = 2").fetchone()[0], 2)
+        conn.close()
+
+
+class PageTest(unittest.TestCase):
+    """Every view renders from the sample logs, and filters and links behave."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp())
+        db_path = cls.tmp / "firewatch.db"
+        conn = db.connect(db_path)
+        Ingester(conn, REPO / "static" / "data").run_once()
+        conn.close()
+        os.environ["FIREWATCH_DB_PATH"] = str(db_path)
+        import importlib
+        import utils.constants
+        import flask_app
+        importlib.reload(utils.constants)
+        cls.flask_app = importlib.reload(flask_app)
+        cls.client = cls.flask_app.app.test_client()
+        cls.base = "start_date=2025-11-13&end_date=2025-11-16&apps=hansel,panditya"
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def get(self, query):
+        response = self.client.get("/?" + query)
+        self.assertEqual(response.status_code, 200, query)
+        return response.get_data(as_text=True)
+
+    def test_every_view_renders(self):
+        for view in ("uptime", "requests", "logs"):
+            self.get(f"view_mode={view}&{self.base}")
+        self.get("")
+
+    def test_bad_parameters_fall_back_to_defaults(self):
+        self.get("view_mode=nonsense&start_date=garbage&top_n=abc&num_lines=-4&apps=nope")
+
+    def test_counts_match_the_log_file(self):
+        page = self.get(f"view_mode=requests&start_date=2025-11-14&end_date=2025-11-14&apps=hansel")
+        on_disk = (REPO / "static/data/hansel-archive/access/hansel-app.access.log-2025-11-14").read_text()
+        expected = sum(1 for l in on_disk.splitlines() if "14/Nov/2025" in l)
+        self.assertRegex(re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", page)), rf"hansel {expected} ")
+
+    def test_links_keep_the_view_and_filters(self):
+        page = self.get(f"view_mode=requests&status=404&{self.base}")
+        ua_link = re.search(r'href="(/\?[^"]*ua=[^"]+)"', page).group(1).replace("&amp;", "&")
+        self.assertIn("view_mode=requests", ua_link)
+        self.assertIn("status=404", ua_link)
+
+    def test_logs_are_capped(self):
+        page = self.get(f"view_mode=logs&num_lines=5&{self.base}")
+        self.assertRegex(page, r"latest 5 of [\d,]+ lines")
+
+
+if __name__ == "__main__":
+    unittest.main()
