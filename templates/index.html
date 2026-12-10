@@ -223,6 +223,39 @@
         </div>
       </section>
 
+      {% if junk_reasons %}
+      <section class="card">
+        <h2>Junk by reason</h2>
+        {# The rules are explained in utils/primary_junk_definitions.py. #}
+        <div class="table-wrap">
+          <table class="data top-n">
+            <thead>
+              <tr>
+                <th>App</th>
+                {% for label, name in junk_reasons %}<th class="num">{{ name }}</th>{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in junk_reason_rows %}
+              <tr>
+                <td>{{ row.name }}</td>
+                {% for label, name in junk_reasons %}<td class="num">{{ row.counts.get(label, 0)|commify }}</td>{% endfor %}
+              </tr>
+              {% endfor %}
+            </tbody>
+            {% if junk_reason_rows|length > 1 %}
+            <tfoot>
+              <tr>
+                <td>Total</td>
+                {% for label, name in junk_reasons %}<td class="num">{{ junk_reason_totals[label]|commify }}</td>{% endfor %}
+              </tr>
+            </tfoot>
+            {% endif %}
+          </table>
+        </div>
+      </section>
+      {% endif %}
+
       <section class="card">
         <h2>Per app per day</h2>
         {# script.js fills this with one chart box per app #}

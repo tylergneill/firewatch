@@ -16,6 +16,8 @@ import gzip
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from utils.primary_junk_definitions import REASONS
+
 DAY = 86400
 _EPOCH = datetime.date(1970, 1, 1)
 
@@ -102,6 +104,21 @@ def per_app_per_day(conn, scope, count_junk=True):
     for app_id, d, junk in conn.execute(
             f"SELECT app_id, ts / {DAY} AS d, COUNT(*) FROM requests WHERE {where} GROUP BY app_id, d", params):
         out[names[app_id]].setdefault(day_from_number(d), dict(empty))["junk"] = junk
+    return out
+
+
+def junk_by_reason(conn, scope):
+    """
+    Per app, how many junk requests fall under each junk rule.
+    Returns {app: {label: count}}, labels as in primary_junk_definitions.REASONS.
+    Reads only the (app_id, ts, junk) index when no filter is set.
+    """
+    names = scope.app_names_by_id
+    out = {app: {} for app in scope.apps}
+    where, params = scope.where(junk=True)
+    for app_id, label, count in conn.execute(
+            f"SELECT app_id, junk, COUNT(*) FROM requests WHERE {where} GROUP BY app_id, junk", params):
+        out[names[app_id]][label] = count
     return out
 
 
@@ -253,7 +270,7 @@ def _read_lines(data_dir, paths, rows):
             when = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
             out[i] = f"[{when:%d/%b/%Y:%H:%M:%S +0000}] (log file no longer on disk)"
         if junk:
-            out[i] = "JUNK  " + out[i]
+            out[i] = f"JUNK ({REASONS.get(junk, junk)})  " + out[i]
     return out
 
 

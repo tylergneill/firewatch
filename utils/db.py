@@ -27,10 +27,11 @@ Tables
     ua_id     user agent (NULL when unknown)
     status    HTTP status code
     req_ms    nginx $request_time in milliseconds (NULL when missing)
-    junk      0 = real traffic,
-              1 = line came from an nginx junk log (fast-failed at the nginx boundary),
-              2 = access-log line that matches the current junk rules
-                  (see primary_junk_definitions.py)
+    junk      0 = real traffic, anything else = junk, and why: 1 nginx junk log,
+              2 probe or blocked network, 3 bot, 4 ignored robots.txt, 5 outdated browser
+              (see primary_junk_definitions.py)
+    ref       where the referer pointed: 0 nowhere, 1 the same site, 2 another site
+              (kept because the robots.txt rule needs it)
     file_id   which log file the line came from
     offset    byte offset of the line in that file, so the logs view can show the
               original line exactly
@@ -45,7 +46,15 @@ Indexes
   reads this much smaller index instead of the whole table. (SQLite uses it only when
   a query says "junk = 0" literally, which queries.py always does.)
 - (ip_id, ts): makes "show me this IP" instant.
-- meta: small key/value settings (rules fingerprint, ingest progress, last run time).
+- meta: small key/value settings (layout version, rules fingerprint, ingest progress,
+  last run time).
+
+Changing the layout
+-------------------
+The database only ever holds what the logs say, so when its layout changes (a new
+column), the importer throws the stored requests away and reads every log again, rather
+than patching old rows that lack the new information. SCHEMA_VERSION says which layout
+the code expects; upgrade() does the rest.
 """
 
 import sqlite3
@@ -81,6 +90,7 @@ CREATE TABLE IF NOT EXISTS requests (
     status   INTEGER NOT NULL,
     req_ms   INTEGER,
     junk     INTEGER NOT NULL,
+    ref      INTEGER NOT NULL DEFAULT 0,
     file_id  INTEGER NOT NULL,
     offset   INTEGER NOT NULL,
     h        INTEGER NOT NULL
@@ -111,6 +121,29 @@ def connect(db_path, readonly=False):
         conn.executescript(SCHEMA)
     conn.execute("PRAGMA cache_size=-65536")  # 64 MB page cache
     return conn
+
+
+SCHEMA_VERSION = "2"  # 2: added requests.ref
+
+
+def upgrade(conn):
+    """
+    If the database was made by an older layout, empty it so that every log is read
+    again. Returns True if it did. Only the ingester calls this.
+    """
+    if get_meta(conn, "schema_version") == SCHEMA_VERSION:
+        return False
+    had_rows = conn.execute("SELECT 1 FROM requests LIMIT 1").fetchone() is not None
+    conn.executescript("""
+        DROP TABLE requests;
+        DELETE FROM files;
+        DELETE FROM paths;
+        DELETE FROM meta WHERE key = 'rules_fingerprint';
+    """)
+    conn.executescript(SCHEMA)
+    set_meta(conn, "schema_version", SCHEMA_VERSION)
+    conn.commit()
+    return had_rows
 
 
 def get_meta(conn, key, default=None):

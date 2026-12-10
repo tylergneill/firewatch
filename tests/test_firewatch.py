@@ -120,6 +120,63 @@ class ImporterTest(unittest.TestCase):
         self.live.write_text(lines(range(3)))
         self.assertEqual(self.ingest(), 3)
 
+    def test_bots_robots_and_old_browsers_are_junk(self):
+        from utils import primary_junk_definitions as rules
+        robots = self.tmp / "robots"
+        robots.mkdir()
+        (robots / "app1.robots.txt").write_text("User-agent: *\nDisallow: /private\n")
+        chrome = lambda v: f"Mozilla/5.0 (Macintosh) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v}.0.0.0 Safari/537.36"
+        def entry(i, route="/x", ua=chrome(142), ref="-"):
+            return (f'app1.info 443 1.2.3.4 - - [14/Nov/2025:00:00:{i:02d} +0000] '
+                    f'"GET {route} HTTP/1.1" 200 12 "{ref}" "{ua}" 0.01\n')
+        self.live.write_text(
+            entry(1)                                                    # a person
+            + entry(2, ua="Mozilla/5.0 (compatible; SERankingBacklinksBot/1.0)")
+            + entry(3, ua="-")
+            + entry(4, route="/private")                                # robots.txt, no referer
+            + entry(5, route="/private", ref="https://www.app1.info/page")  # clicked a link
+            + entry(6, route="/private", ref="https://elsewhere.org/")
+            + entry(7, ua=chrome(108))                                  # three years old
+            + entry(8, ua="Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 "
+                          "(KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1"))
+        old_dir = rules.ROBOTS_DIR
+        rules.ROBOTS_DIR = robots
+        try:
+            self.ingest()
+        finally:
+            rules.ROBOTS_DIR = old_dir
+        conn = sqlite3.connect(self.db_path)
+        labels = [j for (j,) in conn.execute("SELECT junk FROM requests ORDER BY ts")]
+        conn.close()
+        self.assertEqual(labels, [rules.TRAFFIC, rules.BOT, rules.BOT, rules.ROBOTS, rules.TRAFFIC,
+                                  rules.ROBOTS, rules.OLD_BROWSER, rules.OLD_BROWSER])
+
+    def test_relabelling_matches_labelling_on_import(self):
+        # Change the rules after import: the stored labels must come out the same as if the
+        # lines had been read under the new rules.
+        from utils import primary_junk_definitions as rules
+        self.live.write_text(lines(range(5)) + line(9, route="/.env"))
+        self.ingest()
+        conn = db.connect(self.db_path)
+        db.set_meta(conn, "rules_fingerprint", "old")
+        conn.execute("UPDATE requests SET junk = 0")
+        conn.commit()
+        Ingester(conn, self.data).run_once()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM requests WHERE junk = ?", (rules.PROBE,)).fetchone()[0], 1)
+        conn.close()
+
+    def test_an_old_database_is_read_again(self):
+        # A database from before requests.ref existed is emptied and every log read again.
+        self.live.write_text(lines(range(3)))
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript("""
+            CREATE TABLE requests (ts, app_id, ip_id, route_id, ua_id, status, req_ms, junk, file_id, offset, h);
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO requests VALUES (1, 1, 1, 1, 1, 200, 1, 0, 1, 0, 0);
+        """)
+        conn.close()
+        self.assertEqual(self.ingest(), 3)
+
     def test_junk_rules_label_access_lines(self):
         self.live.write_text(line(1) + line(2, route="/.env") + line(3, route="/wp-login.php"))
         self.ingest()
@@ -165,10 +222,19 @@ class PageTest(unittest.TestCase):
         self.get("view_mode=nonsense&start_date=garbage&top_n=abc&num_lines=-4&apps=nope")
 
     def test_counts_match_the_log_file(self):
+        # Every line of the day's access log is either traffic (the Total column) or junk
+        # caught by a rule (every junk reason but the nginx junk log).
         page = self.get(f"view_mode=requests&start_date=2025-11-14&end_date=2025-11-14&apps=hansel")
+        text = re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", page))
         on_disk = (REPO / "static/data/hansel-archive/access/hansel-app.access.log-2025-11-14").read_text()
         expected = sum(1 for l in on_disk.splitlines() if "14/Nov/2025" in l)
-        self.assertRegex(re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", page)), rf"hansel {expected} ")
+        total = int(re.search(r"Junk hansel ([\d,]+) ", text).group(1).replace(",", ""))
+        headers = re.search(r"Junk by reason App (.*?) hansel", text).group(1)
+        counts = re.search(r"Junk by reason App .*? hansel ([\d, ]+?) Per app", text).group(1).split()
+        by_rule = sum(int(c.replace(",", "")) for name, c in
+                      zip(re.findall(r"nginx junk log|probes|bots|ignored robots.txt|outdated browsers", headers), counts)
+                      if name != "nginx junk log")
+        self.assertEqual(total + by_rule, expected)
 
     def test_links_keep_the_view_and_filters(self):
         page = self.get(f"view_mode=requests&status=404&{self.base}")
@@ -191,7 +257,7 @@ class PageTest(unittest.TestCase):
         self.assertNotIn('<tr class="extra-row" hidden>', self.get("apps=hansel-stg&start_date=2025-11-14"))
 
     def test_dev_apps_are_not_prod(self):
-        from flask_app import app_kind, base_name
+        from utils.constants import app_kind, base_name
         self.assertEqual((app_kind("skrutable-dev"), base_name("skrutable-dev")), ("dev", "skrutable"))
         self.assertEqual((app_kind("hansel-stg"), base_name("hansel-stg")), ("stg", "hansel"))
         self.assertEqual((app_kind("splitter-server"), base_name("splitter-server")), ("prd", "splitter-server"))

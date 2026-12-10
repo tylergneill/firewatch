@@ -31,8 +31,12 @@ from urllib.parse import urlencode
 from flask import Flask, render_template, request
 
 from utils import queries
-from utils.constants import DB_PATH, HTTP_STATUS_CODES, IGNORED_APPS, LOG_FILE_PATH, app_names as CONFIGURED_APPS
+from utils.constants import (
+    DB_PATH, EXTRA_KINDS, HTTP_STATUS_CODES, IGNORED_APPS, LOG_FILE_PATH, app_kind, app_names as CONFIGURED_APPS,
+    base_name,
+)
 from utils.geo import geo_for_ip
+from utils.primary_junk_definitions import REASONS
 from utils.queries import Scope
 
 app = Flask(__name__)
@@ -97,26 +101,6 @@ def open_db():
         return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=30)
     except sqlite3.OperationalError:
         return None
-
-
-# Apps whose name ends in "-stg" or "-dev" are staging or dev copies of a prod app. They
-# sit in their own rows of the app selector, hidden until asked for, and are never
-# selected by default.
-EXTRA_KINDS = [("stg", "Staging"), ("dev", "Dev")]
-
-
-def app_kind(name):
-    """'stg' or 'dev' for a staging or dev app, 'prd' for anything else."""
-    for kind, _label in EXTRA_KINDS:
-        if name.endswith(f"-{kind}"):
-            return kind
-    return "prd"
-
-
-def base_name(name):
-    """The prod app a staging or dev app belongs to: 'hansel-dev' -> 'hansel'."""
-    kind = app_kind(name)
-    return name if kind == "prd" else name[: -len(kind) - 1]
 
 
 @app.route("/")
@@ -241,6 +225,15 @@ def requests_view(conn, scope, days, top_n):
     for code in all_codes:
         totals[code] = sum(r["statuses"].get(code, 0) for r in app_counts)
 
+    # Junk broken down by the rule that caught it, with a column only for rules that
+    # caught something.
+    by_reason = queries.junk_by_reason(conn, scope)
+    reasons = [(label, name) for label, name in REASONS.items()
+               if any(by_reason[a].get(label) for a in selected)]
+    junk_reason_rows = [{"name": a, "counts": by_reason[a]} for a in selected]
+    junk_reason_totals = {label: sum(r["counts"].get(label, 0) for r in junk_reason_rows)
+                          for label, _ in reasons}
+
     percentiles = queries.response_time_percentiles(conn, scope, PERCENTILES)
     visitors = queries.unique_visitors(conn, scope)
     return dict(
@@ -248,6 +241,7 @@ def requests_view(conn, scope, days, top_n):
         requests_by_day_data=json.dumps(requests_by_day),
         junk_requests_by_day_data=json.dumps(junk_by_day),
         junk_counts=junk_counts, total_junk_count=sum(junk_counts.values()),
+        junk_reasons=reasons, junk_reason_rows=junk_reason_rows, junk_reason_totals=junk_reason_totals,
         app_counts=app_counts, app_counts_totals=totals, all_status_codes=all_codes,
         app_percentile_stats=[{"name": a, "percentiles": percentiles[a]} for a in selected],
         unique_visitor_counts=sorted(({"app": a, "count": visitors[a]} for a in selected),

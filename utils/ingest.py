@@ -44,12 +44,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from utils import db
-from utils.constants import DB_PATH, IGNORED_APPS, LOG_FILE_PATH
-from utils.primary_junk_definitions import (
-    is_blocked_ip,
-    is_junk_probe,
-    rules_fingerprint,
-)
+from utils.constants import DB_PATH, IGNORED_APPS, LOG_FILE_PATH, base_name
+from utils import primary_junk_definitions as rules
 
 # --- Recognizing log files by name -------------------------------------------------
 
@@ -84,7 +80,7 @@ def classify_log_name(name):
 # backslash-quote is tolerated too.
 _Q = rb'"((?:[^"\\]|\\.)*)"'
 LINE_RE = re.compile(
-    rb"^\S+\s+\S+\s+(\S+)\s+-\s+\S+\s+\[([^\]]+)\]\s+" + _Q
+    rb"^(\S+)\s+\S+\s+(\S+)\s+-\s+\S+\s+\[([^\]]+)\]\s+" + _Q
     + rb"\s+(\d{3})\s+\S+\s+" + _Q + rb"\s+" + _Q + rb"(?:\s+(\S+))?"
 )
 # Fallback for lines that don't fit the full format: just IP and time.
@@ -119,12 +115,13 @@ def parse_time(t):
 def parse_line(line):
     """
     Parse one raw log line (bytes, without its newline) into
-    (ts, ip, route, ua, status, req_ms), or None if not even IP and time can be read.
-    route, ua and req_ms may be None; status is 0 when unknown.
+    (ts, ip, route, ua, status, req_ms, ref), or None if not even IP and time can be read.
+    route, ua and req_ms may be None; status is 0 when unknown; ref says where the
+    referer points (rules.REF_NONE / REF_SAME_SITE / REF_OTHER_SITE).
     """
     m = LINE_RE.match(line)
     if m:
-        ip, t, request, status, _referer, ua, req_time = m.groups()
+        host, ip, t, request, status, referer, ua, req_time = m.groups()
         ts = parse_time(t)
         if ts is None:
             return None
@@ -135,14 +132,15 @@ def parse_line(line):
             req_ms = round(float(req_time) * 1000) if req_time else None
         except ValueError:
             req_ms = None
+        ref = rules.referer_kind(host.decode("ascii", "replace"), referer.decode("utf-8", "replace"))
         return (ts, ip.decode("ascii", "replace"), route,
-                ua.decode("utf-8", "replace"), int(status), req_ms)
+                ua.decode("utf-8", "replace"), int(status), req_ms, ref)
     m = MINIMAL_RE.match(line)
     if m:
         ts = parse_time(m.group(2))
         if ts is None:
             return None
-        return ts, m.group(1).decode("ascii", "replace"), None, None, 0, None
+        return ts, m.group(1).decode("ascii", "replace"), None, None, 0, None, rules.REF_NONE
     return None
 
 
@@ -173,14 +171,15 @@ def fingerprint(path):
 
 
 INSERT_SQL = """
-INSERT INTO requests(ts, app_id, ip_id, route_id, ua_id, status, req_ms, junk, file_id, offset, h)
-SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+INSERT INTO requests(ts, app_id, ip_id, route_id, ua_id, status, req_ms, junk, file_id, offset, h, ref)
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
 WHERE NOT EXISTS (
     SELECT 1 FROM requests WHERE app_id = ?2 AND ts = ?1 AND h = ?11 AND file_id != ?9
 )
 """
 
 CHUNK_BYTES = 8 * 1024 * 1024
+_MISSING = object()  # marks a value not yet in a cache (None and False are real values)
 
 
 class Ingester:
@@ -191,47 +190,107 @@ class Ingester:
         self.ips = db.Lookup(conn, "ips", "ip")
         self.routes = db.Lookup(conn, "routes", "route")
         self.uas = db.Lookup(conn, "uas", "ua")
-        self._ip_blocked = {}
+        self._ip_blocked, self._route_probe, self._ua_bot, self._robots, self._ua_stale = {}, {}, {}, {}, {}
+        self.robots, self.robots_texts = rules.load_robots()
+        if db.upgrade(conn):
+            log("The database layout changed: reading every log again.")
 
     # -- junk rules --
+    # The rules themselves are in primary_junk_definitions.py. Each check is cached by
+    # the value it looks at (IP, route, user agent), because the same few values make up
+    # most lines.
 
-    def junk_label(self, source, ip, route):
+    def _cached(self, cache, key, compute):
+        value = cache.get(key, _MISSING)
+        if value is _MISSING:
+            if len(cache) > 300_000:
+                cache.clear()
+            value = cache[key] = compute()
+        return value
+
+    def junk_label(self, source, app, ip, route, ua, ref, ts):
+        """The junk label for one line (see primary_junk_definitions.py)."""
         if source == SOURCE_JUNK:
-            return 1
-        blocked = self._ip_blocked.get(ip)
-        if blocked is None:
-            blocked = is_blocked_ip(ip)
-            if len(self._ip_blocked) > 300_000:
-                self._ip_blocked.clear()
-            self._ip_blocked[ip] = blocked
-        return 2 if blocked or is_junk_probe(route) else 0
+            return rules.NGINX
+        if (self._cached(self._ip_blocked, ip, lambda: rules.is_blocked_ip(ip))
+                or self._cached(self._route_probe, route, lambda: rules.is_junk_probe(route))):
+            return rules.PROBE
+        if self._cached(self._ua_bot, ua, lambda: rules.is_bot_ua(ua)):
+            return rules.BOT
+        if ref != rules.REF_SAME_SITE:
+            parser = self.robots.get(base_name(app))
+            if parser and self._cached(self._robots, (app, route, ua),
+                                       lambda: rules.robots_forbid(parser, route, ua)):
+                return rules.ROBOTS
+        limit = self._cached(self._ua_stale, ua, lambda: rules.stale_after(ua))
+        if limit is not None and ts > limit:
+            return rules.OLD_BROWSER
+        return rules.TRAFFIC
 
     def relabel_if_rules_changed(self):
-        """Re-apply the junk rules to every stored access-log request if they changed."""
-        current = rules_fingerprint()
+        """
+        Re-apply the junk rules to every stored access-log request if they changed.
+
+        Rather than test every request, each distinct IP, route and user agent (and each
+        distinct app, route and user agent for robots.txt) is tested once in Python, the
+        answers go into temporary tables, and one UPDATE joins against them.
+        """
+        current = rules.rules_fingerprint(self.robots_texts)
         if db.get_meta(self.conn, "rules_fingerprint") == current:
             return
         log("Junk rules changed: relabelling stored requests...")
         conn = self.conn
-        conn.execute("CREATE TEMP TABLE IF NOT EXISTS bad_routes(id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TEMP TABLE IF NOT EXISTS bad_ips(id INTEGER PRIMARY KEY)")
-        conn.execute("DELETE FROM bad_routes")
-        conn.execute("DELETE FROM bad_ips")
+        conn.executescript("""
+            DROP TABLE IF EXISTS temp.bad_routes; CREATE TEMP TABLE bad_routes(id INTEGER PRIMARY KEY);
+            DROP TABLE IF EXISTS temp.bad_ips;    CREATE TEMP TABLE bad_ips(id INTEGER PRIMARY KEY);
+            DROP TABLE IF EXISTS temp.bot_uas;    CREATE TEMP TABLE bot_uas(id INTEGER PRIMARY KEY);
+            DROP TABLE IF EXISTS temp.stale_uas;  CREATE TEMP TABLE stale_uas(id INTEGER PRIMARY KEY, after INTEGER);
+            DROP TABLE IF EXISTS temp.forbidden;
+            CREATE TEMP TABLE forbidden(app_id, route_id, ua_id, PRIMARY KEY (app_id, route_id, ua_id));
+        """)
         conn.executemany("INSERT INTO bad_routes VALUES (?)",
                          ((i,) for i, r in conn.execute("SELECT id, route FROM routes").fetchall()
-                          if is_junk_probe(r)))
+                          if rules.is_junk_probe(r)))
         conn.executemany("INSERT INTO bad_ips VALUES (?)",
                          ((i,) for i, ip in conn.execute("SELECT id, ip FROM ips").fetchall()
-                          if is_blocked_ip(ip)))
-        conn.execute("UPDATE requests SET junk = 0 WHERE junk = 2")
-        changed = conn.execute(
-            "UPDATE requests SET junk = 2 WHERE junk = 0 AND "
-            "(route_id IN (SELECT id FROM bad_routes) OR ip_id IN (SELECT id FROM bad_ips))"
-        ).rowcount
+                          if rules.is_blocked_ip(ip)))
+        uas = conn.execute("SELECT id, ua FROM uas").fetchall()
+        conn.executemany("INSERT INTO bot_uas VALUES (?)", ((i,) for i, ua in uas if rules.is_bot_ua(ua)))
+        conn.executemany("INSERT INTO stale_uas VALUES (?, ?)",
+                         ((i, after) for i, ua in uas if (after := rules.stale_after(ua)) is not None))
+        for app_id, app in conn.execute("SELECT id, name FROM apps").fetchall():
+            parser = self.robots.get(base_name(app))
+            if not parser:
+                continue
+            triples = conn.execute("""
+                SELECT DISTINCT r.route_id, r.ua_id, routes.route, uas.ua FROM requests r
+                JOIN routes ON routes.id = r.route_id LEFT JOIN uas ON uas.id = r.ua_id
+                WHERE r.app_id = ? AND r.junk != 1 AND r.ref != 1""", (app_id,)).fetchall()
+            conn.executemany("INSERT INTO forbidden VALUES (?, ?, ?)",
+                             ((app_id, route_id, ua_id) for route_id, ua_id, route, ua in triples
+                              if rules.robots_forbid(parser, route, ua)))
+        # The CASE checks the rules in the same order as junk_label().
+        conn.execute(f"""
+            UPDATE requests SET junk = CASE
+                WHEN route_id IN (SELECT id FROM bad_routes) OR ip_id IN (SELECT id FROM bad_ips)
+                    THEN {rules.PROBE}
+                WHEN ua_id IN (SELECT id FROM bot_uas) THEN {rules.BOT}
+                WHEN ref != {rules.REF_SAME_SITE} AND EXISTS (
+                        SELECT 1 FROM forbidden f WHERE f.app_id = requests.app_id
+                        AND f.route_id = requests.route_id AND f.ua_id IS requests.ua_id)
+                    THEN {rules.ROBOTS}
+                WHEN ts > (SELECT after FROM stale_uas WHERE id = requests.ua_id) THEN {rules.OLD_BROWSER}
+                ELSE {rules.TRAFFIC}
+            END
+            WHERE junk != {rules.NGINX}""")
         db.set_meta(conn, "rules_fingerprint", current)
         conn.commit()
-        self._ip_blocked.clear()
-        log(f"  {changed:,} requests now labelled junk by the rules.")
+        for cache in (self._ip_blocked, self._route_probe, self._ua_bot, self._robots, self._ua_stale):
+            cache.clear()
+        counts = dict(conn.execute("SELECT junk, COUNT(*) FROM requests GROUP BY junk").fetchall())
+        log("  now: " + ", ".join(
+            f"{counts.get(code, 0):,} {name}" for code, name in rules.REASONS.items()
+        ) + f", {counts.get(rules.TRAFFIC, 0):,} real traffic")
 
     # -- scanning --
 
@@ -320,7 +379,7 @@ class Ingester:
                 if end < 0:
                     leftover = data
                     continue
-                stored += self._store_lines(data[:end + 1], pos, app_id, source, file_id)
+                stored += self._store_lines(data[:end + 1], pos, app, app_id, source, file_id)
                 pos += end + 1
                 leftover = data[end + 1:]
                 conn.execute("UPDATE files SET bytes_read = ? WHERE id = ?", (pos, file_id))
@@ -329,7 +388,7 @@ class Ingester:
             log(f"  {rel}: {stored:,} new lines")
         return stored
 
-    def _store_lines(self, block, start_offset, app_id, source, file_id):
+    def _store_lines(self, block, start_offset, app, app_id, source, file_id):
         rows = []
         offset = start_offset
         for line in block.split(b"\n")[:-1]:
@@ -338,11 +397,11 @@ class Ingester:
             parsed = parse_line(line.rstrip(b"\r"))
             if parsed is None:
                 continue
-            ts, ip, route, ua, status, req_ms = parsed
+            ts, ip, route, ua, status, req_ms, ref = parsed
             rows.append((
                 ts, app_id, self.ips.id_for(ip), self.routes.id_for(route), self.uas.id_for(ua),
-                status, req_ms, self.junk_label(source, ip, route), file_id, line_offset,
-                line_hash(line),
+                status, req_ms, self.junk_label(source, app, ip, route, ua, ref, ts), file_id,
+                line_offset, line_hash(line), ref,
             ))
         before = self.conn.total_changes
         self.conn.executemany(INSERT_SQL, rows)

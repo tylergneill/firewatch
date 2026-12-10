@@ -24,6 +24,26 @@ app_names += [
     if app_name != "splitter-server"
 ]
 
+# Apps whose name ends in "-stg" or "-dev" are staging or dev copies of a prod app. They
+# sit in their own rows of the app selector, hidden until asked for, are never selected
+# by default, and use their prod app's robots.txt for the junk rules.
+EXTRA_KINDS = [("stg", "Staging"), ("dev", "Dev")]
+
+
+def app_kind(name):
+    """'stg' or 'dev' for a staging or dev app, 'prd' for anything else."""
+    for kind, _label in EXTRA_KINDS:
+        if name.endswith(f"-{kind}"):
+            return kind
+    return "prd"
+
+
+def base_name(name):
+    """The prod app a staging or dev app belongs to: 'hansel-dev' -> 'hansel'."""
+    kind = app_kind(name)
+    return name if kind == "prd" else name[: -len(kind) - 1]
+
+
 # Apps whose logs are never imported or shown. Firewatch's own traffic is mostly its
 # owner looking at it, so it would only clutter the picker and the database.
 IGNORED_APPS = {"firewatch", "firewatch-stg"}
