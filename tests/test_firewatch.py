@@ -257,10 +257,18 @@ class PageTest(unittest.TestCase):
         total = int(re.search(r"Junk hansel ([\d,]+) ", text).group(1).replace(",", ""))
         headers = re.search(r"Junk by reason App (.*?) hansel", text).group(1)
         counts = re.search(r"Junk by reason App .*? hansel ([\d, ]+?) Per app", text).group(1).split()
-        by_rule = sum(int(c.replace(",", "")) for name, c in
-                      zip(re.findall(r"nginx junk log|probes|bots|ignored robots.txt|outdated browsers", headers), counts)
-                      if name != "nginx junk log")
+        from utils.primary_junk_definitions import REASONS
+        names = re.findall("|".join(re.escape(n) for n in REASONS.values()), headers)
+        self.assertEqual(len(names), len(counts))
+        by_rule = sum(int(c.replace(",", "")) for name, c in zip(names, counts) if name != "nginx junk log")
         self.assertEqual(total + by_rule, expected)
+
+    def test_uptime_ignores_the_status_filter(self):
+        # Filtered to one status, every active day would come out blue.
+        days = lambda page: re.findall(r'class="status-day status-([a-z-]+)" title', page)
+        unfiltered = days(self.get(f"view_mode=uptime&{self.base}"))
+        self.assertTrue(unfiltered)
+        self.assertEqual(days(self.get(f"view_mode=uptime&status=200&{self.base}")), unfiltered)
 
     def test_links_keep_the_view_and_filters(self):
         page = self.get(f"view_mode=requests&status=404&{self.base}")

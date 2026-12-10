@@ -21,6 +21,7 @@ ip, ua, status   filters, applied to every view
 junk        1 to include junk lines in the Logs view
 """
 
+import dataclasses
 import datetime
 import json
 import os
@@ -197,7 +198,9 @@ def index():
                       status=int(filter_status) if filter_status else None).resolve(conn)
         context["ingest"] = queries.ingest_status(conn)
         if view_mode == "uptime":
-            daily = queries.per_app_per_day(conn, scope, count_junk=False)
+            # The colours are about the mix of status codes, so a status filter would
+            # leave only that one code and paint every active day blue. Uptime ignores it.
+            daily = queries.per_app_per_day(conn, dataclasses.replace(scope, status=None), count_junk=False)
             context["uptime_data"] = {a: [(d, uptime_color(daily[a].get(d))) for d in days] for a in selected}
         elif view_mode == "requests":
             context.update(requests_view(conn, scope, days, top_n))
