@@ -134,15 +134,15 @@ class ImporterTest(unittest.TestCase):
         self.live.write_text(lines(range(3)))
         self.assertEqual(self.ingest(), 3)
 
-    def test_bots_robots_and_old_browsers_are_junk(self):
+    def test_junk_rules_beyond_probes(self):
         from utils import primary_junk_definitions as rules
         robots = self.tmp / "robots"
         robots.mkdir()
         (robots / "app1.robots.txt").write_text("User-agent: *\nDisallow: /private\n")
         chrome = lambda v: f"Mozilla/5.0 (Macintosh) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v}.0.0.0 Safari/537.36"
-        def entry(i, route="/x", ua=chrome(142), ref="-"):
+        def entry(i, route="/x", ua=chrome(142), ref="-", status=200):
             return (f'app1.info 443 1.2.3.4 - - [14/Nov/2025:00:00:{i:02d} +0000] '
-                    f'"GET {route} HTTP/1.1" 200 12 "{ref}" "{ua}" 0.01\n')
+                    f'"GET {route} HTTP/1.1" {status} 12 "{ref}" "{ua}" 0.01\n')
         self.live.write_text(
             entry(1)                                                    # a person
             + entry(2, ua="Mozilla/5.0 (compatible; SERankingBacklinksBot/1.0)")
@@ -154,7 +154,9 @@ class ImporterTest(unittest.TestCase):
             + entry(8, ua="Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 "
                           "(KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1")
             + entry(9, ua=chrome(109), ref="https://app1.info/page")      # Windows 7, clicking around
-            + entry(10, ua="Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"))
+            + entry(10, ua="Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")
+            + entry(11, status=404)                                     # a missing page
+            + entry(12, status=404, ref="https://app1.info/page"))      # a broken link on the site
         old_dir = rules.ROBOTS_DIR
         rules.ROBOTS_DIR = robots
         try:
@@ -173,7 +175,7 @@ class ImporterTest(unittest.TestCase):
         self.assertEqual(relabelled, labels)
         self.assertEqual(labels, [rules.TRAFFIC, rules.BOT, rules.BOT, rules.ROBOTS, rules.TRAFFIC,
                                   rules.ROBOTS, rules.OLD_BROWSER, rules.OLD_BROWSER, rules.TRAFFIC,
-                                  rules.SEARCH_ENGINE])
+                                  rules.SEARCH_ENGINE, rules.NOT_FOUND, rules.TRAFFIC])
 
     def test_relabelling_matches_labelling_on_import(self):
         # Change the rules after import: the stored labels must come out the same as if the

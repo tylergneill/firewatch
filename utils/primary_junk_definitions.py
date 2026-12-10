@@ -24,6 +24,10 @@ in this order:
                   people do, though (Chrome 109 is the last for Windows 7, and Android
                   in-app browsers lag behind), and a person clicking around the site
                   sends a same-site referer, so those requests stay traffic.
+  7 NOT_FOUND     a 404, requested without a referer from the same site. Mostly
+                  scanners guessing at pages and links to pages that no longer exist. A
+                  404 reached by clicking a link on the site stays traffic, because that
+                  is a broken link worth fixing.
 
 Changing a rule here (or a robots file in static/robots) is all it takes. The ingester
 notices that the rules changed (it keeps a fingerprint of them in the database) and
@@ -42,7 +46,7 @@ from urllib.robotparser import RobotFileParser
 
 # --- The labels -----------------------------------------------------------------------
 
-TRAFFIC, NGINX, PROBE, BOT, ROBOTS, OLD_BROWSER, SEARCH_ENGINE = 0, 1, 2, 3, 4, 5, 6
+TRAFFIC, NGINX, PROBE, BOT, ROBOTS, OLD_BROWSER, SEARCH_ENGINE, NOT_FOUND = 0, 1, 2, 3, 4, 5, 6, 7
 
 # Short names, for the page and the logs view.
 REASONS = {
@@ -52,7 +56,11 @@ REASONS = {
     BOT: "bots",
     ROBOTS: "ignored robots.txt",
     OLD_BROWSER: "outdated browsers",
+    NOT_FOUND: "not found",
 }
+
+# The status code of a page that doesn't exist (rule 7).
+NOT_FOUND_STATUS = 404
 
 # --- 2: probes and blocked networks ---------------------------------------------------
 
@@ -257,6 +265,7 @@ def rules_fingerprint(robots_texts=None) -> str:
     text = repr((
         BLOCKED_CIDRS, JUNK_PROBE_PATTERNS, SEARCH_ENGINE_UA_PATTERNS, BOT_UA_PATTERNS,
         NOT_BOT_UA_PATTERNS, robots_texts, "old browsers only without same-site referer",
+        NOT_FOUND_STATUS,
         RELEASE_DAYS, CHROME_ANCHOR, FIREFOX_ANCHOR, SLACK_RELEASES, sorted(FIREFOX_ESR), SAFARI_MIN,
     ))
     return hashlib.sha1(text.encode()).hexdigest()[:16]

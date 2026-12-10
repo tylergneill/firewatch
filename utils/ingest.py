@@ -207,7 +207,7 @@ class Ingester:
             value = cache[key] = compute()
         return value
 
-    def junk_label(self, app, ip, route, ua, ref, ts):
+    def junk_label(self, app, ip, route, ua, ref, ts, status):
         """The junk label for one access-log line (see primary_junk_definitions.py)."""
         if (self._cached(self._ip_blocked, ip, lambda: rules.is_blocked_ip(ip))
                 or self._cached(self._route_probe, route, lambda: rules.is_junk_probe(route))):
@@ -224,6 +224,8 @@ class Ingester:
         limit = self._cached(self._ua_stale, ua, lambda: rules.stale_after(ua))
         if limit is not None and ts > limit:
             return rules.OLD_BROWSER
+        if status == rules.NOT_FOUND_STATUS:
+            return rules.NOT_FOUND
         return rules.TRAFFIC
 
     def relabel_if_rules_changed(self):
@@ -281,6 +283,7 @@ class Ingester:
                         AND f.route_id = requests.route_id AND f.ua_id IS requests.ua_id)
                     THEN {rules.ROBOTS}
                 WHEN ts > (SELECT after FROM stale_uas WHERE id = requests.ua_id) THEN {rules.OLD_BROWSER}
+                WHEN status = {rules.NOT_FOUND_STATUS} THEN {rules.NOT_FOUND}
                 ELSE {rules.TRAFFIC}
             END""")
         db.set_meta(conn, "rules_fingerprint", current)
@@ -404,7 +407,7 @@ class Ingester:
             ts, ip, route, ua, status, req_ms, ref = parsed
             rows.append((
                 ts, app_id, self.ips.id_for(ip), self.routes.id_for(route), self.uas.id_for(ua),
-                status, req_ms, self.junk_label(app, ip, route, ua, ref, ts), file_id,
+                status, req_ms, self.junk_label(app, ip, route, ua, ref, ts, status), file_id,
                 line_offset, line_hash(line), ref,
             ))
         before = self.conn.total_changes
