@@ -192,8 +192,6 @@ class Ingester:
         self.uas = db.Lookup(conn, "uas", "ua")
         self._ip_blocked, self._route_probe, self._ua_bot, self._robots, self._ua_stale = {}, {}, {}, {}, {}
         self.robots, self.robots_texts = rules.load_robots()
-        if db.upgrade(conn):
-            log("The database layout changed: reading every log again.")
 
     # -- junk rules --
     # The rules themselves are in primary_junk_definitions.py. Each check is cached by
@@ -438,6 +436,8 @@ def main():
         log("Another ingester is running; waiting for it to stop.")
         fcntl.flock(lock_file, fcntl.LOCK_EX)
 
+    if db.discard_if_old(args.db):
+        log("The database layout changed: deleted the old database, reading every log again.")
     conn = db.connect(args.db)
     ingester = Ingester(conn, args.data_dir)
     while True:

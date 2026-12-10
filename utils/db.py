@@ -54,7 +54,7 @@ Changing the layout
 The database only ever holds what the logs say, so when its layout changes (a new
 column), the importer throws the stored requests away and reads every log again, rather
 than patching old rows that lack the new information. SCHEMA_VERSION says which layout
-the code expects; upgrade() does the rest.
+the code expects; discard_if_old() does the rest.
 """
 
 import sqlite3
@@ -109,16 +109,22 @@ def connect(db_path, readonly=False):
     Open the database. The web app opens it read-only; only the ingester writes.
 
     WAL mode lets the web app read while the ingester writes, without either waiting.
+    Opening it for writing first throws away a database made by an older layout (see
+    discard_if_old), so the caller always gets the current layout.
     """
     db_path = Path(db_path)
     if readonly:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     else:
+        discard_if_old(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path, timeout=30)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA)
+        if get_meta(conn, "schema_version") is None:  # a new file
+            set_meta(conn, "schema_version", SCHEMA_VERSION)
+            conn.commit()
     conn.execute("PRAGMA cache_size=-65536")  # 64 MB page cache
     return conn
 
@@ -126,24 +132,33 @@ def connect(db_path, readonly=False):
 SCHEMA_VERSION = "2"  # 2: added requests.ref
 
 
-def upgrade(conn):
+def discard_if_old(db_path):
     """
-    If the database was made by an older layout, empty it so that every log is read
-    again. Returns True if it did. Only the ingester calls this.
+    If the database file was made by an older layout, delete it (with its -wal and -shm
+    files), so that the importer starts a new one and reads every log again. Returns
+    True if it deleted one. Only the ingester calls this, while holding its lock.
+
+    Deleting the files, rather than emptying the tables inside, needs no free disk
+    space: SQLite writes every change to a page into the WAL first, so emptying a big
+    table on a nearly full disk fails with "database or disk is full". The web app opens
+    the database afresh for each page, so it simply finds the new file.
     """
-    if get_meta(conn, "schema_version") == SCHEMA_VERSION:
+    db_path = Path(db_path)
+    if not db_path.exists():
         return False
-    had_rows = conn.execute("SELECT 1 FROM requests LIMIT 1").fetchone() is not None
-    conn.executescript("""
-        DROP TABLE requests;
-        DELETE FROM files;
-        DELETE FROM paths;
-        DELETE FROM meta WHERE key = 'rules_fingerprint';
-    """)
-    conn.executescript(SCHEMA)
-    set_meta(conn, "schema_version", SCHEMA_VERSION)
-    conn.commit()
-    return had_rows
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+        try:
+            version = get_meta(conn, "schema_version")
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:  # no meta table: older than any layout version
+        version = None
+    if version == SCHEMA_VERSION:
+        return False
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    return True
 
 
 def get_meta(conn, key, default=None):
