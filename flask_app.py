@@ -1,457 +1,288 @@
-import os
-from collections import Counter, defaultdict
+"""
+The Firewatch web UI.
 
+Everything the page shows comes from the Firewatch database (see utils/db.py), which the
+ingester keeps up to date in the background (see utils/ingest.py). This module only reads.
+
+All page state lives in the URL: which apps, which days, which view, filters, Top N and
+Tail N. There is no server-side session, so every link, bookmark and reload shows the
+same thing, whichever gunicorn worker answers.
+
+URL parameters
+--------------
+apps        comma-separated app names (default: all prod apps; the apps in IGNORED_APPS
+            are never shown)
+start_date  first day, YYYY-MM-DD, UTC (default: today; at most MAX_DAYS before end_date)
+end_date    last day, YYYY-MM-DD, UTC (default: today)
+view_mode   uptime | requests | logs (default: uptime)
+top_n       rows in the Top N tables (default 20)
+num_lines   lines per app in the Logs view (default 20)
+ip, ua, status   filters, applied to every view
+junk        1 to include junk lines in the Logs view
+"""
+
+import dataclasses
 import datetime
 import json
-import re
-import shelve
-from flask import Flask, render_template, request, session, redirect, url_for, jsonify
-from urllib.parse import urlparse, parse_qs
-import geoip2
+import os
+import sqlite3
+import time
+from urllib.parse import urlencode
 
-from utils.utils import (find_app_version, parse_line, get_geo_for_ip, get_log_sources_for_app, get_junk_log_sources_for_app, read_lines_from_files, get_dates_from_request_args, tail_lines, _process_single_log_file, _process_single_junk_log_file)
-from utils.constants import app_names, LOG_FILE_PATH, HTTP_STATUS_CODES
+from flask import Flask, render_template, request
 
-# Detect debug mode from environment
-DEBUG_ENV = os.environ.get("FLASK_DEBUG") == "1"
-
-APP_VERSION= find_app_version()
-
-MAX_LINES_PER_FILE = 20
+from utils import queries
+from utils.constants import (
+    DB_PATH, EXTRA_KINDS, HTTP_STATUS_CODES, IGNORED_APPS, LOG_FILE_PATH, app_kind, app_names as CONFIGURED_APPS,
+    base_name,
+)
+from utils.geo import geo_for_ip
+from utils.primary_junk_definitions import REASONS
+from utils.queries import Scope
 
 app = Flask(__name__)
-app.secret_key = os.urandom(24)
-app.debug = DEBUG_ENV
+app.debug = os.environ.get("FLASK_DEBUG") == "1"
 
-# Ensure the cache directory exists once at startup.
-CACHE_DIR = "static/cache"
-os.makedirs(os.path.join(app.root_path, CACHE_DIR), exist_ok=True)
-CACHE_FILE = os.path.join(CACHE_DIR, "firewatch_cache.db")
-LOG_FILE_PATH_RESOLVED = LOG_FILE_PATH.resolve()
+PERCENTILES = [50, 75, 90, 95, 99]
+MAX_DAYS = 3 * 366  # longest date range a page will show
+STALE_DAYS = 31  # longest range opened on when there's no data for today (see index())
+UPTIME_COLORS = {
+    "no-activity": "No activity",
+    "red": "Activity, but no 200s",
+    "yellow": "High 5xx/2xx error ratio (>= 10%)",
+    "green": "Healthy (5xx/2xx < 10%)",
+    "blue": "Activity, 200s, and no 5xx errors (503s from the rate limit don't count)",
+}
 
-@app.template_filter('commify')
+
+def find_app_version():
+    with open(os.path.join(os.path.dirname(__file__), "VERSION"), encoding="utf8") as f:
+        return f.readline().split("=")[1].strip().strip("'\"")
+
+
+APP_VERSION = find_app_version()
+
+
+@app.template_filter("commify")
 def commify_filter(value):
     return "{:,}".format(value)
 
 
+def bounded_int(text, default, low, high):
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        return default
+    return value if low <= value <= high else default
+
+
+def parse_date(text, default):
+    try:
+        return datetime.date.fromisoformat(text)
+    except (TypeError, ValueError):
+        return default
+
+
+def uptime_color(counts):
+    """Colour of one day in the Uptime bars (same thresholds as before)."""
+    if not counts or counts["total"] == 0:
+        return "no-activity"
+    if counts["2xx"] == 0:
+        return "red"
+    if counts["5xx"] == 0:
+        return "blue"
+    return "yellow" if counts["5xx"] / counts["2xx"] >= 0.1 else "green"
+
+
+def open_db():
+    """Open the database read-only, or return None if the ingester hasn't created it yet."""
+    if not DB_PATH.exists():
+        return None
+    try:
+        return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=30)
+    except sqlite3.OperationalError:
+        return None
+
+
 @app.route("/")
 def index():
-    start_date, end_date = get_dates_from_request_args(request.args)
-    prod_app_names = sorted([name for name in app_names if not name.endswith('-stg')])
-    non_default_items = {'firewatch', 'kalpataru-grove'}
-    default_prod_app_names = [app for app in prod_app_names if app not in non_default_items]
-    stg_app_names = sorted([name for name in app_names if name.endswith('-stg')])
+    args = request.args
+    today = datetime.datetime.now(datetime.timezone.utc).date()
 
-    selected_apps = session.get('selected_apps') or default_prod_app_names
-    selected_apps.sort()
-
-    # Tail log data
+    conn = open_db()
     try:
-        num_lines = int(request.args.get('num_lines', MAX_LINES_PER_FILE))
-    except (ValueError, TypeError):
-        num_lines = MAX_LINES_PER_FILE
-    
-    # Add some bounds
-    if not 1 <= num_lines <= 10000:
-        num_lines = MAX_LINES_PER_FILE
+        seen_apps = queries.known_apps(conn) if conn else []
+    except sqlite3.OperationalError:  # the ingester has created the file but not the tables yet
+        conn.close()
+        conn, seen_apps = None, []
+    # IGNORED_APPS are filtered here too, in case a database still holds their rows from
+    # before they were ignored.
+    all_apps = list(CONFIGURED_APPS) + [
+        a for a in seen_apps if a not in CONFIGURED_APPS and a not in IGNORED_APPS
+    ]
+    prod_apps = sorted(a for a in all_apps if app_kind(a) == "prd")
 
-    # Top N parameter: controls the number of top IPs/User Agents shown
-    # Get it from request args, fall back to session, then to default.
-    top_n_str = request.args.get('top_n')
-    if top_n_str:
-        try:
-            top_n = int(top_n_str)
-            # Ensure top_n is within reasonable bounds
-            if not 1 <= top_n <= 1000:
-                top_n = session.get('top_n', 20)
-        except (ValueError, TypeError):
-            top_n = session.get('top_n', 20)
-    else:
-        top_n = session.get('top_n', 20)
+    # Apps come either from the selector's checkboxes (apps=a&apps=b) or from links (apps=a,b).
+    asked = [a for value in args.getlist("apps") for a in value.split(",")]
+    selected = sorted({a for a in asked if a in all_apps}) or prod_apps
+    # With no dates in the URL the page opens on today, unless the newest stored request
+    # is older than that (a local run on the sample logs, or an importer that has stopped).
+    # Then it opens on the stored data instead, up to its last STALE_DAYS days so that a
+    # big database doesn't make the first page slow, and says so.
+    opening = (today, today)
+    if conn and not args.get("start_date") and not args.get("end_date"):
+        stored = queries.data_range(conn)
+        if stored and stored[1] < today:
+            first, last = stored
+            opening = (max(first, last - datetime.timedelta(days=STALE_DAYS - 1)), last)
+    start = parse_date(args.get("start_date"), opening[0])
+    end = parse_date(args.get("end_date"), opening[1])
+    if end < start:
+        start, end = end, start
+    start = max(start, end - datetime.timedelta(days=MAX_DAYS - 1))
+    view_mode = args.get("view_mode") if args.get("view_mode") in ("uptime", "requests", "logs") else "uptime"
+    top_n = bounded_int(args.get("top_n"), 20, 1, 1000)
+    num_lines = bounded_int(args.get("num_lines"), 20, 1, 10000)
+    filter_ip = args.get("ip") or None
+    filter_ua = args.get("ua") or None
+    filter_status = args.get("status") if (args.get("status") or "").isdigit() else None
+    include_junk = args.get("junk") == "1"
 
-    # Save the latest valid top_n to the session
-    session['top_n'] = top_n
-
-    # Determine the current view mode (uptime, requests, or logs)
-    view_mode = request.args.get('view_mode', 'uptime')
-
-    # Filters for logs view
-    tail_filter_ip = request.args.get('ip') if view_mode == 'logs' else None
-    tail_filter_status = request.args.get('status') if view_mode == 'logs' else None
-
-    filter_ip = request.args.get('ip')
-    filter_ua = request.args.get('ua')
-    filter_status = request.args.get('status')
-
-    # --- Data Processing ---
-    # Initialize aggregated data structures
-    total = 0
-    total_req_time = 0.0
-    ip_counts = Counter()
-    ua_counts = Counter()
-    route_app_counts = defaultdict(Counter)
-    status_counts = Counter()
-    app_counts = defaultdict(Counter)
-    ip_status_counts = defaultdict(Counter)
-    app_response_times = defaultdict(list)
-    app_ip_sets = defaultdict(set)
-    app_requests_by_day = defaultdict(lambda: defaultdict(int))
-    junk_requests_by_day = defaultdict(lambda: defaultdict(int))
-    
-    # Initialize uptime data structures
-    uptime_data = {}
-    num_days = (end_date - start_date).days + 1
-    for app_name in selected_apps:
-        uptime_data[app_name] = {
-            (start_date + datetime.timedelta(days=i)): {'2xx': 0, '5xx': 0, 'total': 0} for i in range(num_days)
-        }
-
-    today_str = datetime.date.today().isoformat()
-    app_logs = {} # Still need to collect raw lines for the 'logs' view
-
-    with shelve.open(CACHE_FILE) as cache:
-        for app_name in selected_apps:
-            log_files_for_app = get_log_sources_for_app(app_name, LOG_FILE_PATH, start_date, end_date)
-            junk_log_files_for_app = get_junk_log_sources_for_app(app_name, LOG_FILE_PATH, start_date, end_date)
-            
-            for log_file in log_files_for_app:
-                log_file_abs = str(log_file.resolve())
-                cache_key = str(log_file.resolve().relative_to(LOG_FILE_PATH_RESOLVED))
-                # A log file is considered "current active" if its name doesn't end with a date suffix
-                # (e.g., "app-app.access.log" vs "app-app.access.log-2023-10-27")
-                is_current_active_log_file = not re.search(r'\d{4}-\d{2}-\d{2}$', log_file.stem)
-
-                processed_file_data = None
-
-                # We don't cache filtered results
-                if any([filter_ip, filter_ua, filter_status]):
-                    processed_file_data = _process_single_log_file(log_file_abs, app_name, filter_ip, filter_ua, filter_status)
-                elif not is_current_active_log_file and cache_key in cache:
-                    processed_file_data = cache[cache_key]
-                else:
-                    processed_file_data = _process_single_log_file(log_file_abs, app_name)
-                    if not is_current_active_log_file: # Only cache if it's not the current active log
-                        cache[cache_key] = processed_file_data
-                
-                if not processed_file_data:
-                    continue
-
-                total += processed_file_data["total"]
-                total_req_time += processed_file_data["total_req_time"]
-                ip_counts.update(processed_file_data["ip_counts"])
-                ua_counts.update(processed_file_data["ua_counts"])
-                for route, counts in processed_file_data["route_app_counts"].items():
-                    route_app_counts[route].update(counts)
-                status_counts.update(processed_file_data["status_counts"])
-                for app_n, counts in processed_file_data["app_counts"].items():
-                    app_counts[app_n].update(counts)
-                for ip, counts in processed_file_data["ip_status_counts"].items():
-                    ip_status_counts[ip].update(counts)
-                app_response_times[app_name].extend(processed_file_data["app_response_times"].get(app_name, []))
-                app_ip_sets[app_name].update(processed_file_data["app_ip_sets"].get(app_name, []))
-                
-                for date_str, count in processed_file_data["app_requests_by_day"].get(app_name, {}).items():
-                    app_requests_by_day[app_name][datetime.date.fromisoformat(date_str)] += count
-
-                for date_str, counts in processed_file_data["uptime_data"].get(app_name, {}).items():
-                    date_obj = datetime.date.fromisoformat(date_str)
-                    if date_obj in uptime_data.get(app_name, {}):
-                        uptime_data[app_name][date_obj]['2xx'] += counts.get('2xx', 0)
-                        uptime_data[app_name][date_obj]['5xx'] += counts.get('5xx', 0)
-                        uptime_data[app_name][date_obj]['total'] += counts.get('total', 0)
-
-            for log_file in junk_log_files_for_app:
-                log_file_abs = str(log_file.resolve())
-                cache_key = f"junk_{log_file.resolve().relative_to(LOG_FILE_PATH_RESOLVED)}"
-                is_current_active_log_file = not re.search(r'\d{4}-\d{2}-\d{2}$', log_file.stem)
-
-                processed_file_data = None
-                if not is_current_active_log_file and cache_key in cache:
-                    processed_file_data = cache[cache_key]
-                else:
-                    processed_file_data = _process_single_junk_log_file(log_file_abs, app_name)
-                    if not is_current_active_log_file:
-                        cache[cache_key] = processed_file_data
-                
-                if not processed_file_data:
-                    continue
-                
-                for date_str, count in processed_file_data["junk_requests_by_day"].get(app_name, {}).items():
-                    junk_requests_by_day[app_name][datetime.date.fromisoformat(date_str)] += count
-
-            # Raw view data
-            if tail_filter_ip or tail_filter_status:
-                filtered_lines = []
-                for line_bytes in read_lines_from_files(log_files_for_app):
-                    p = parse_line(line_bytes)
-                    if not p:
-                        continue
-                    
-                    ip_match = (not tail_filter_ip) or (p['ip'] == tail_filter_ip)
-                    status_match = (not tail_filter_status) or (p['status'] == tail_filter_status)
-
-                    if ip_match and status_match:
-                        filtered_lines.append(line_bytes.decode("utf-8", errors="replace"))
-                
-                app_logs[app_name] = filtered_lines
-            else:
-                raw_lines_to_fetch = num_lines
-                all_lines_bytes = []
-                for log_file in log_files_for_app:
-                    all_lines_bytes.extend(tail_lines(log_file, raw_lines_to_fetch))
-                if len(all_lines_bytes) > raw_lines_to_fetch:
-                    all_lines_bytes = all_lines_bytes[-raw_lines_to_fetch:]
-                app_logs[app_name] = [l.decode("utf-8", errors="replace") for l in all_lines_bytes]
-    
-    # --- Post-processing and Preparation for Render ---
-
-    # Prepare data for the Per App Per Day chart
-    all_dates = [start_date + datetime.timedelta(days=i) for i in range((end_date - start_date).days + 1)]
-    requests_by_day_labels = [date.strftime('%Y-%m-%d') for date in all_dates]
-    requests_by_day_data = {}
-    for app_name in selected_apps:
-        requests_by_day_data[app_name] = [app_requests_by_day[app_name].get(date, 0) for date in all_dates]
-    junk_requests_by_day_data = {}
-    for app_name in selected_apps:
-        junk_requests_by_day_data[app_name] = [junk_requests_by_day[app_name].get(date, 0) for date in all_dates]
-
-    # Finalize uptime data colors
-    final_uptime_data = {}
-    for app_name, daily_counts in uptime_data.items():
-        final_uptime_data[app_name] = {}
-        for date, counts in daily_counts.items():
-            
-            color = 'red' # Default to red if not explicitly set below
-
-            if counts['total'] == 0:
-                color = 'no-activity' # Dark gray for zero activity
-            elif counts['2xx'] == 0:
-                color = 'red' # No 200s, but there is activity
-            else:
-                # We have activity and 2xx requests
-                if counts['5xx'] == 0:
-                    color = 'blue' # Activity, 200s, and NO 500s
-                else:
-                    # We have 5xx errors, calculate ratio
-                    ratio = counts['5xx'] / counts['2xx']
-                    if ratio >= 0.1: # User's threshold for "too high"
-                        color = 'yellow' # High ratio of 5xx to 2xx
-                    else:
-                        color = 'green' # Low ratio of 5xx to 2xx
-            
-            final_uptime_data[app_name][date] = color
-    
-    uptime_data = final_uptime_data
-
-    # Calculate junk totals per app
-    junk_counts = {}
-    total_junk_count = 0
-    for app_name in selected_apps:
-        count = sum(junk_requests_by_day[app_name].values())
-        junk_counts[app_name] = count
-        total_junk_count += count
-
-    ip_counts_top = []
-    for ip, count in ip_counts.most_common(top_n):
-        ip_counts_top.append({
-            "ip": ip,
-            "count": count,
-            "status_summary": dict(ip_status_counts[ip].most_common())
-        })
-    
-    for ip_data in ip_counts_top:
-        geo_info = get_geo_for_ip(ip_data['ip'])
-        if isinstance(geo_info, dict) and 'error' in geo_info:
-            ip_data['geo'] = geo_info
-        else:
-            ip_data['geo'] = {
-                'country': geo_info.country.name if geo_info.country else 'N/A',
-                'country_iso': geo_info.country.iso_code if geo_info.country else 'N/A',
-                'city': geo_info.city.name if geo_info.city else 'N/A',
-                'state': geo_info.subdivisions[0].name if geo_info.subdivisions else 'N/A',
-                'latitude': geo_info.location.latitude if geo_info.location else 'N/A',
-                'longitude': geo_info.location.longitude if geo_info.location else 'N/A',
-                'time_zone': geo_info.location.time_zone if geo_info.location else 'N/A',
-            }
-    
-    avg_req_time = total_req_time / total if total > 0 else 0
-
-    # Create a structured list of apps for the template
-    prod_app_names = sorted([name for name in app_names if not name.endswith('-stg')])
-    stg_app_names = sorted([name for name in app_names if name.endswith('-stg')])
-
-    app_pairs = []
-    prod_apps_with_stg = [name.replace('-stg', '') for name in stg_app_names]
-
-    for name in prod_app_names:
-        if name in prod_apps_with_stg:
-            app_pairs.append({'prd': name, 'stg': f'{name}-stg'})
-        else:
-            app_pairs.append({'prd': name, 'stg': None})
-
-    # Sort pairs alphabetically by prod name for consistent order
-    app_pairs.sort(key=lambda x: x['prd'])
-
-    all_status_codes = sorted(list(status_counts.keys()))
-
-    app_counts_table = []
-    for app_name in selected_apps:
-        app_data = {
-            "name": app_name,
-            "total": sum(app_counts[app_name].values()),
-            "statuses": { code: app_counts[app_name].get(code, 0) for code in all_status_codes }
-        }
-        app_counts_table.append(app_data)
-    
-    # Sort by name
-    app_counts_table.sort(key=lambda x: x['name'])
-
-    app_counts_totals = defaultdict(int)
-    for app_data in app_counts_table:
-        app_counts_totals['total'] += app_data['total']
-        for code, count in app_data['statuses'].items():
-            app_counts_totals[code] += count
-
-    total_route_counts = Counter()
-    for route, app_counts_for_route in route_app_counts.items():
-        total_route_counts[route] = sum(app_counts_for_route.values())
-    
-    top_routes_names = [route for route, count in total_route_counts.most_common(top_n)]
-
-    route_counts_list = []
-    for route_name in top_routes_names:
-        app_counts_for_route = route_app_counts[route_name]
-        for app_name, count in app_counts_for_route.items():
-            route_counts_list.append({
-                "route": route_name,
-                "app": app_name,
-                "count": count
-            })
-            
-    route_counts_list.sort(key=lambda x: (total_route_counts[x['route']], x['count']), reverse=True)
-
-    def calculate_percentiles(data, percentiles_to_calc):
-        if not data:
-            return {p: 0 for p in percentiles_to_calc}
-        data.sort()
-        n = len(data)
-        results = {}
-        for p in percentiles_to_calc:
-            idx = int((p / 100) * (n - 1))
-            results[p] = data[idx] * 1000
-        return results
-
-    percentiles_to_calculate = [50, 75, 90, 95, 99]
-    app_percentile_stats = []
-
-    sorted_apps = sorted(selected_apps)
-
-    for app_name in sorted_apps:
-        response_times = app_response_times.get(app_name, [])
-        total_requests = sum(app_counts[app_name].values())
-        if not response_times:
-            # Still show the app, but with 0 stats
-            stats = {p: 0 for p in percentiles_to_calculate}
-        else:
-            stats = calculate_percentiles(response_times, percentiles_to_calculate)
-
-        app_percentile_stats.append({
-            "name": app_name,
-            "total": total_requests,
-            "percentiles": stats
-        })
-
-    unique_visitor_counts = []
-    for app_name in selected_apps:
-        unique_visitor_counts.append({
-            "app": app_name,
-            "count": len(app_ip_sets[app_name])
-        })
-    
-    unique_visitor_counts.sort(key=lambda x: x['count'], reverse=True)
-
-    uptime_color_explanations = {
-        'no-activity': 'No activity',
-        'red': 'Activity, but no 200s',
-        'yellow': 'High 5xx/2xx error ratio (>= 10%)',
-        'green': 'Healthy (5xx/2xx < 10%)',
-        'blue': 'Activity, 200s, and no 5xx errors'
+    # The current state, as it goes into links. link(**changes) builds a URL that keeps
+    # everything else as it is; a change to None drops that parameter.
+    state = {
+        "apps": ",".join(selected), "start_date": start.isoformat(), "end_date": end.isoformat(),
+        "view_mode": view_mode, "top_n": top_n, "num_lines": num_lines,
+        "ip": filter_ip, "ua": filter_ua, "status": filter_status, "junk": "1" if include_junk else None,
     }
 
-    return render_template(
-        "index.html",
-        app_version=APP_VERSION,
-        start_date=start_date.isoformat(),
-        end_date=end_date.isoformat(),
-        app_names=app_names,
-        app_pairs=app_pairs,
-        all_apps_json=json.dumps(app_names),
-        prd_apps_json=json.dumps(prod_app_names),
-        stg_apps_json=json.dumps(stg_app_names),
-        selected_apps=selected_apps,
-        selected_apps_json=json.dumps(selected_apps),
-        app_logs=app_logs,
-        num_lines=num_lines,
-        top_n=top_n,
-        view_mode=view_mode,
-        total=total,
-        ip_counts=ip_counts_top,
-        ua_counts=ua_counts.most_common(top_n),
-        route_counts_list=route_counts_list,
-        status_counts=status_counts.most_common(),
-        app_counts=app_counts_table,
-        app_counts_totals=app_counts_totals,
-        all_status_codes=all_status_codes,
-        http_status_codes=HTTP_STATUS_CODES,
-        filter_ip=filter_ip,
-        filter_ua=filter_ua,
-        filter_status=filter_status,
-        avg_req_time=avg_req_time,
-        tail_filter_ip=tail_filter_ip,
-        tail_filter_status=tail_filter_status,
-        uptime_data=uptime_data,
-        app_percentile_stats=app_percentile_stats,
-        unique_visitor_counts=unique_visitor_counts,
-        percentiles_to_calculate=percentiles_to_calculate,
-        uptime_color_explanations=uptime_color_explanations,
-        requests_by_day_labels=json.dumps(requests_by_day_labels),
-        requests_by_day_data=json.dumps(requests_by_day_data),
-        junk_requests_by_day_data=json.dumps(junk_requests_by_day_data),
-        junk_counts=junk_counts,
-        total_junk_count=total_junk_count,
+    def link(**changes):
+        merged = {**state, **changes}
+        return "/?" + urlencode({k: v for k, v in merged.items() if v not in (None, "")})
+
+    # The selector table: one column per app, one row per kind (prod first, then the
+    # kinds in EXTRA_KINDS that have any apps). Each cell holds that app's name for that
+    # kind, or None where it has none (e.g. splitter-server has no staging).
+    bases = sorted({base_name(a) for a in all_apps})
+    app_rows = [
+        {"kind": kind, "label": label,
+         "cells": [(b if kind == "prd" else f"{b}-{kind}") if (b if kind == "prd" else f"{b}-{kind}") in all_apps else None
+                   for b in bases]}
+        for kind, label in [("prd", "Prod"), *EXTRA_KINDS]
+    ]
+    app_rows = [row for row in app_rows if any(row["cells"])]
+
+    days = [start + datetime.timedelta(days=i) for i in range((end - start).days + 1)]
+    context = dict(
+        app_version=APP_VERSION, link=link, hidden_state=state,
+        start_date=start.isoformat(), end_date=end.isoformat(),
+        quick_dates=quick_date_links(link, start, end, today),
+        app_rows=app_rows, selected_apps=selected,
+        extras_label=" & ".join(label.lower() for kind, label in EXTRA_KINDS
+                                 if any(row["kind"] == kind for row in app_rows)),
+        extras_shown=any(app_kind(a) != "prd" for a in selected), selected_apps_json=json.dumps(selected),
+        view_mode=view_mode, top_n=top_n, num_lines=num_lines,
+        filter_ip=filter_ip, filter_ua=filter_ua, filter_status=filter_status, include_junk=include_junk,
+        http_status_codes=HTTP_STATUS_CODES, percentiles_to_calculate=PERCENTILES,
+        uptime_color_explanations=UPTIME_COLORS, ingest=None, now=int(time.time()),
+        opened_on_stored=opening if opening != (today, today) else None,
+    )
+    if conn is None:
+        return render_template("index.html", **context)
+
+    # Only the selected view is computed, so switching to Uptime doesn't pay for the
+    # Top N tables, and the Logs view doesn't pay for the charts.
+    started = time.perf_counter()
+    try:
+        scope = Scope(selected, start, end, ip=filter_ip, ua=filter_ua,
+                      status=int(filter_status) if filter_status else None).resolve(conn)
+        context["ingest"] = queries.ingest_status(conn)
+        if view_mode == "uptime":
+            # The colours are about the mix of status codes, so a status filter would
+            # leave only that one code and paint every active day blue. Uptime ignores it.
+            daily = queries.per_app_per_day(conn, dataclasses.replace(scope, status=None), count_junk=False)
+            context["uptime_data"] = {a: [(d, uptime_color(daily[a].get(d))) for d in days] for a in selected}
+        elif view_mode == "requests":
+            context.update(requests_view(conn, scope, days, top_n))
+        else:
+            app_logs, log_totals = queries.log_lines(conn, scope, LOG_FILE_PATH, num_lines, include_junk)
+            context.update(app_logs=app_logs, log_totals=log_totals)
+    finally:
+        conn.close()
+    context["query_seconds"] = time.perf_counter() - started
+    return render_template("index.html", **context)
+
+
+def requests_view(conn, scope, days, top_n):
+    """Everything the Requests view shows."""
+    selected = scope.apps
+    daily = queries.per_app_per_day(conn, scope)
+    requests_by_day = {a: [daily[a].get(d, {}).get("total", 0) for d in days] for a in selected}
+    junk_by_day = {a: [daily[a].get(d, {}).get("junk", 0) for d in days] for a in selected}
+    junk_counts = {a: sum(junk_by_day[a]) for a in selected}
+
+    by_status = queries.status_counts(conn, scope)
+    all_codes = sorted({code for counts in by_status.values() for code in counts}, key=int)
+    app_counts = [{"name": a, "total": sum(by_status[a].values()), "statuses": by_status[a]} for a in selected]
+    totals = {"total": sum(r["total"] for r in app_counts)}
+    for code in all_codes:
+        totals[code] = sum(r["statuses"].get(code, 0) for r in app_counts)
+
+    # Junk broken down by the rule that caught it, with a column only for rules that
+    # caught something.
+    by_reason = queries.junk_by_reason(conn, scope)
+    reasons = [(label, name) for label, name in REASONS.items()
+               if any(by_reason[a].get(label) for a in selected)]
+    junk_reason_rows = [{"name": a, "counts": by_reason[a]} for a in selected]
+    junk_reason_totals = {label: sum(r["counts"].get(label, 0) for r in junk_reason_rows)
+                          for label, _ in reasons}
+
+    percentiles = queries.response_time_percentiles(conn, scope, PERCENTILES)
+    visitors = queries.unique_visitors(conn, scope)
+    return dict(
+        requests_by_day_labels=json.dumps([d.isoformat() for d in days]),
+        requests_by_day_data=json.dumps(requests_by_day),
+        junk_requests_by_day_data=json.dumps(junk_by_day),
+        junk_counts=junk_counts, total_junk_count=sum(junk_counts.values()),
+        junk_reasons=reasons, junk_reason_rows=junk_reason_rows, junk_reason_totals=junk_reason_totals,
+        app_counts=app_counts, app_counts_totals=totals, all_status_codes=all_codes,
+        app_percentile_stats=[{"name": a, "percentiles": percentiles[a]} for a in selected],
+        unique_visitor_counts=sorted(({"app": a, "count": visitors[a]} for a in selected),
+                                     key=lambda x: x["count"], reverse=True),
+        ip_counts=[{"ip": ip, "count": c, "status_summary": s, "geo": geo_for_ip(ip)}
+                   for ip, c, s in queries.top_ips(conn, scope, top_n)],
+        ua_counts=queries.top_user_agents(conn, scope, top_n),
+        route_counts_list=[{"route": r, "app": a, "count": c} for r, a, c in queries.top_routes(conn, scope, top_n)],
     )
 
-@app.route("/select_apps", methods=['POST'])
-def select_apps():
-    # Update the session with the newly selected applications
-    session['selected_apps'] = request.form.getlist('apps')
-    
-    # Attempt to redirect the user back to the page they came from,
-    # preserving all existing query parameters to maintain the state (e.g., dates, top_n, view_mode).
-    referrer_url = request.referrer
-    if referrer_url:
-        parsed_url = urlparse(referrer_url)
-        query_params = parse_qs(parsed_url.query)
-        
-        # Convert list values from parse_qs to single values suitable for url_for.
-        redirect_args = {k: v[0] for k, v in query_params.items()}
-        
-        # Prioritize parameters submitted directly with the form (e.g., view_memode),
-        # then fallback to parameters from the referrer's query string,
-        # and finally to hardcoded defaults if neither is available.
-        # This ensures view state and other filters are maintained across app selections.
-        redirect_args['view_mode'] = request.form.get('view_mode', redirect_args.get('view_mode', 'requests'))
-        redirect_args['start_date'] = redirect_args.get('start_date', request.form.get('start_date', (datetime.date.today() - datetime.timedelta(days=7)).isoformat()))
-        redirect_args['end_date'] = redirect_args.get('end_date', request.form.get('end_date', datetime.date.today().isoformat()))
-        redirect_args['top_n'] = redirect_args.get('top_n', request.form.get('top_n', session.get('top_n', 20)))
-        redirect_args['num_lines'] = redirect_args.get('num_lines', request.form.get('num_lines', MAX_LINES_PER_FILE))
 
-        return redirect(url_for('index', **redirect_args))
-    
-    # If no referrer is available, redirect to the default index page.
-    return redirect(url_for('index'))
+def quick_date_links(link, start, end, today):
+    """
+    Links for the Day / Week / Month buttons, worked out here in UTC so that the browser's
+    own time zone can't shift them. "<" and ">" move the current range back or forward;
+    the middle button jumps to today, this week (Sunday to Saturday) or this month.
+    """
+    def dates(a, b):
+        return link(start_date=a.isoformat(), end_date=b.isoformat())
+
+    def shift(days):
+        step = datetime.timedelta(days=days)
+        return dates(start + step, end + step)
+
+    def month(year, mon):
+        first = datetime.date(year + (mon - 1) // 12, (mon - 1) % 12 + 1, 1)
+        following = datetime.date(first.year + first.month // 12, first.month % 12 + 1, 1)
+        return dates(first, following - datetime.timedelta(days=1))
+
+    sunday = today - datetime.timedelta(days=(today.weekday() + 1) % 7)
+    return {
+        "previous_day": shift(-1), "today": dates(today, today), "next_day": shift(1),
+        "previous_week": shift(-7), "this_week": dates(sunday, sunday + datetime.timedelta(days=6)),
+        "next_week": shift(7),
+        "previous_month": month(start.year, start.month - 1), "this_month": month(today.year, today.month),
+        "next_month": month(start.year, start.month + 1),
+    }
 
 
 if __name__ == "__main__":
-    # Local run
-    app.run(host="127.0.0.1", port=5070, debug=DEBUG_ENV)
+    app.run(host="127.0.0.1", port=5071, debug=app.debug)
