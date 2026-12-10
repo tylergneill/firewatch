@@ -10,8 +10,8 @@ same thing, whichever gunicorn worker answers.
 
 URL parameters
 --------------
-apps        comma-separated app names (default: all prod apps except kalpataru-grove;
-            the apps in IGNORED_APPS are never shown)
+apps        comma-separated app names (default: all prod apps; the apps in IGNORED_APPS
+            are never shown)
 start_date  first day, YYYY-MM-DD, UTC (default: today; at most MAX_DAYS before end_date)
 end_date    last day, YYYY-MM-DD, UTC (default: today)
 view_mode   uptime | requests | logs (default: uptime)
@@ -38,7 +38,6 @@ from utils.queries import Scope
 app = Flask(__name__)
 app.debug = os.environ.get("FLASK_DEBUG") == "1"
 
-NOT_DEFAULT = {"kalpataru-grove"}
 PERCENTILES = [50, 75, 90, 95, 99]
 MAX_DAYS = 3 * 366  # longest date range a page will show
 STALE_DAYS = 31  # longest range opened on when there's no data for today (see index())
@@ -118,11 +117,10 @@ def index():
     ]
     prod_apps = sorted(a for a in all_apps if not a.endswith("-stg"))
     stg_apps = sorted(a for a in all_apps if a.endswith("-stg"))
-    default_apps = [a for a in prod_apps if a not in NOT_DEFAULT]
 
     # Apps come either from the selector's checkboxes (apps=a&apps=b) or from links (apps=a,b).
     asked = [a for value in args.getlist("apps") for a in value.split(",")]
-    selected = sorted({a for a in asked if a in all_apps}) or default_apps
+    selected = sorted({a for a in asked if a in all_apps}) or prod_apps
     # With no dates in the URL the page opens on today, unless the newest stored request
     # is older than that (a local run on the sample logs, or an importer that has stopped).
     # Then it opens on the stored data instead, up to its last STALE_DAYS days so that a
