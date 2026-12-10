@@ -118,8 +118,16 @@ def index():
     # Apps come either from the selector's checkboxes (apps=a&apps=b) or from links (apps=a,b).
     asked = [a for value in args.getlist("apps") for a in value.split(",")]
     selected = sorted({a for a in asked if a in all_apps}) or default_apps
-    start = parse_date(args.get("start_date"), today)
-    end = parse_date(args.get("end_date"), today)
+    # With no dates in the URL the page opens on today, unless the newest stored request
+    # is older than that (a local run on the sample logs, or an importer that has stopped):
+    # then it opens on that newest day, and says so.
+    opening_day = today
+    if conn and not args.get("start_date") and not args.get("end_date"):
+        latest = queries.latest_day(conn)
+        if latest and latest < today:
+            opening_day = latest
+    start = parse_date(args.get("start_date"), opening_day)
+    end = parse_date(args.get("end_date"), opening_day)
     if end < start:
         start, end = end, start
     start = max(start, end - datetime.timedelta(days=MAX_DAYS - 1))
@@ -158,6 +166,7 @@ def index():
         filter_ip=filter_ip, filter_ua=filter_ua, filter_status=filter_status, include_junk=include_junk,
         http_status_codes=HTTP_STATUS_CODES, percentiles_to_calculate=PERCENTILES,
         uptime_color_explanations=UPTIME_COLORS, ingest=None, now=int(time.time()),
+        opened_on_latest=opening_day if opening_day != today else None,
     )
     if conn is None:
         return render_template("index.html", **context)

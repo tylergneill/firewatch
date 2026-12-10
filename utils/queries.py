@@ -261,6 +261,20 @@ def known_apps(conn):
     return [name for (name,) in conn.execute("SELECT name FROM apps ORDER BY name")]
 
 
+def latest_day(conn):
+    """The UTC day of the newest stored request, or None if there are none.
+
+    One MAX(ts) per app, so each is a single step down the (app_id, ts, junk) index
+    rather than a scan of the whole table.
+    """
+    (latest,) = conn.execute(
+        "SELECT MAX((SELECT MAX(ts) FROM requests WHERE app_id = apps.id)) FROM apps"
+    ).fetchone()
+    if latest is None:
+        return None
+    return datetime.datetime.fromtimestamp(latest, datetime.timezone.utc).date()
+
+
 def ingest_status(conn):
     """When the ingester last finished a pass, and how many files it still has to read."""
     meta = dict(conn.execute("SELECT key, value FROM meta"))

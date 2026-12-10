@@ -171,6 +171,15 @@ class PageTest(unittest.TestCase):
         self.assertIn("view_mode=requests", ua_link)
         self.assertIn("status=404", ua_link)
 
+    def test_opens_on_the_newest_day_with_data(self):
+        # The sample logs end on Nov 16, 2025, so with no dates the page opens there.
+        page = self.get("view_mode=requests")
+        self.assertIn('value="2025-11-16"', page)
+        self.assertIn("No data after Nov 16, 2025", page)
+        # Dates in the URL are taken as they are, with no notice.
+        page = self.get("start_date=2025-11-14&end_date=2025-11-14")
+        self.assertNotIn("No data after", page)
+
     def test_logs_are_capped(self):
         page = self.get(f"view_mode=logs&num_lines=5&{self.base}")
         self.assertRegex(page, r"latest 5 of [\d,]+ lines")
