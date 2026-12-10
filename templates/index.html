@@ -135,8 +135,9 @@
       {% endif %}
     </nav>
 
-    {% if opened_on_latest %}
-      <p class="notice">No data after {{ opened_on_latest.strftime('%b %-d, %Y') }}, so the page opened on that day. <a href="{{ quick_dates.today }}">Show today</a></p>
+    {% if opened_on_stored %}
+      {% set first, last = opened_on_stored %}
+      <p class="notice">No data after {{ last.strftime('%b %-d, %Y') }}, so the page opened on the stored data, {{ first.strftime('%b %-d') }} to {{ last.strftime('%b %-d, %Y') }}. <a href="{{ quick_dates.today }}">Show today</a></p>
     {% endif %}
 
     {# script.js swaps these two while a new page loads. #}

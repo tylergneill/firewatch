@@ -261,18 +261,20 @@ def known_apps(conn):
     return [name for (name,) in conn.execute("SELECT name FROM apps ORDER BY name")]
 
 
-def latest_day(conn):
-    """The UTC day of the newest stored request, or None if there are none.
+def data_range(conn):
+    """The UTC days of the oldest and newest stored requests, or None if there are none.
 
-    One MAX(ts) per app, so each is a single step down the (app_id, ts, junk) index
-    rather than a scan of the whole table.
+    One MIN(ts) and one MAX(ts) per app, so each is a single step down the
+    (app_id, ts, junk) index rather than a scan of the whole table.
     """
-    (latest,) = conn.execute(
-        "SELECT MAX((SELECT MAX(ts) FROM requests WHERE app_id = apps.id)) FROM apps"
+    first, last = conn.execute(
+        "SELECT MIN((SELECT MIN(ts) FROM requests WHERE app_id = apps.id)),"
+        "       MAX((SELECT MAX(ts) FROM requests WHERE app_id = apps.id)) FROM apps"
     ).fetchone()
-    if latest is None:
+    if last is None:
         return None
-    return datetime.datetime.fromtimestamp(latest, datetime.timezone.utc).date()
+    day = lambda ts: datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).date()
+    return day(first), day(last)
 
 
 def ingest_status(conn):

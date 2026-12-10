@@ -41,6 +41,7 @@ app.debug = os.environ.get("FLASK_DEBUG") == "1"
 NOT_DEFAULT = {"firewatch", "kalpataru-grove"}
 PERCENTILES = [50, 75, 90, 95, 99]
 MAX_DAYS = 3 * 366  # longest date range a page will show
+STALE_DAYS = 31  # longest range opened on when there's no data for today (see index())
 UPTIME_COLORS = {
     "no-activity": "No activity",
     "red": "Activity, but no 200s",
@@ -119,15 +120,17 @@ def index():
     asked = [a for value in args.getlist("apps") for a in value.split(",")]
     selected = sorted({a for a in asked if a in all_apps}) or default_apps
     # With no dates in the URL the page opens on today, unless the newest stored request
-    # is older than that (a local run on the sample logs, or an importer that has stopped):
-    # then it opens on that newest day, and says so.
-    opening_day = today
+    # is older than that (a local run on the sample logs, or an importer that has stopped).
+    # Then it opens on the stored data instead, up to its last STALE_DAYS days so that a
+    # big database doesn't make the first page slow, and says so.
+    opening = (today, today)
     if conn and not args.get("start_date") and not args.get("end_date"):
-        latest = queries.latest_day(conn)
-        if latest and latest < today:
-            opening_day = latest
-    start = parse_date(args.get("start_date"), opening_day)
-    end = parse_date(args.get("end_date"), opening_day)
+        stored = queries.data_range(conn)
+        if stored and stored[1] < today:
+            first, last = stored
+            opening = (max(first, last - datetime.timedelta(days=STALE_DAYS - 1)), last)
+    start = parse_date(args.get("start_date"), opening[0])
+    end = parse_date(args.get("end_date"), opening[1])
     if end < start:
         start, end = end, start
     start = max(start, end - datetime.timedelta(days=MAX_DAYS - 1))
@@ -166,7 +169,7 @@ def index():
         filter_ip=filter_ip, filter_ua=filter_ua, filter_status=filter_status, include_junk=include_junk,
         http_status_codes=HTTP_STATUS_CODES, percentiles_to_calculate=PERCENTILES,
         uptime_color_explanations=UPTIME_COLORS, ingest=None, now=int(time.time()),
-        opened_on_latest=opening_day if opening_day != today else None,
+        opened_on_stored=opening if opening != (today, today) else None,
     )
     if conn is None:
         return render_template("index.html", **context)

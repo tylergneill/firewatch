@@ -171,10 +171,11 @@ class PageTest(unittest.TestCase):
         self.assertIn("view_mode=requests", ua_link)
         self.assertIn("status=404", ua_link)
 
-    def test_opens_on_the_newest_day_with_data(self):
-        # The sample logs end on Nov 16, 2025, so with no dates the page opens there.
+    def test_opens_on_the_stored_data_when_there_is_none_for_today(self):
+        # The sample logs run from Nov 13 to Nov 16, 2025, so with no dates the page opens on those days.
         page = self.get("view_mode=requests")
-        self.assertIn('value="2025-11-16"', page)
+        self.assertIn('id="start_date" name="start_date" value="2025-11-13"', page)
+        self.assertIn('id="end_date" name="end_date" value="2025-11-16"', page)
         self.assertIn("No data after Nov 16, 2025", page)
         # Dates in the URL are taken as they are, with no notice.
         page = self.get("start_date=2025-11-14&end_date=2025-11-14")
