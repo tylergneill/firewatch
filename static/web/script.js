@@ -61,6 +61,10 @@ function show_bottom_view(view_name) {
   if (!selected) return;
   document.querySelectorAll('.bottom_view').forEach(view => { view.style.display = 'none'; });
   selected.style.display = 'block';
+  // Mark the matching button as the active one.
+  document.querySelectorAll('button[data-view]').forEach(button => {
+    button.classList.toggle('active', button.dataset.view === view_name);
+  });
   localStorage.setItem('bottom-view', view_name);
 }
 
@@ -79,9 +83,22 @@ document.addEventListener('DOMContentLoaded', () => {
   const charts = {};
   let chartCounter = 0;
 
+  // What each canvas shows, so every chart can be drawn again when the theme changes.
+  const shown = {};
+
+  // Chart.js draws onto a canvas, so CSS can't recolour it: the axis and grid colours
+  // are read from the page's CSS variables each time a chart is drawn.
+  function themeColors() {
+    const style = getComputedStyle(document.body);
+    return { text: style.getPropertyValue('--muted').trim(), grid: style.getPropertyValue('--border').trim() };
+  }
+
   function renderChart(canvasId, app, isJunk) {
     if (charts[canvasId]) charts[canvasId].destroy();
+    shown[canvasId] = [app, isJunk];
     const data = (isJunk ? JUNK_REQUESTS_BY_DAY_DATA : REQUESTS_BY_DAY_DATA)[app];
+    const colors = themeColors();
+    const axis = { ticks: { color: colors.text }, grid: { color: colors.grid } };
     charts[canvasId] = new Chart(document.getElementById(canvasId).getContext('2d'), {
       type: 'bar',
       data: {
@@ -89,18 +106,26 @@ document.addEventListener('DOMContentLoaded', () => {
         datasets: [{
           label: `${isJunk ? 'Total Junk Requests' : 'Total Requests'} for ${app}`,
           data: data,
-          backgroundColor: isJunk ? 'rgba(255, 99, 132, 0.2)' : 'rgba(54, 162, 235, 0.2)',
-          borderColor: isJunk ? 'rgba(255, 99, 132, 1)' : 'rgba(54, 162, 235, 1)',
+          backgroundColor: isJunk ? 'rgba(229, 83, 75, 0.35)' : 'rgba(232, 89, 12, 0.35)',
+          borderColor: isJunk ? 'rgba(229, 83, 75, 1)' : 'rgba(232, 89, 12, 1)',
           borderWidth: 1,
+          borderRadius: 3,
         }],
       },
       options: {
-        scales: { y: { beginAtZero: true } },
+        scales: { x: axis, y: { ...axis, beginAtZero: true } },
         plugins: { legend: { display: false } },
         animation: { duration: 0 },
       },
     });
   }
+
+  // toggle_dark_mode() announces the change; redraw every chart in the new colours.
+  document.addEventListener('firewatch:theme', () => {
+    Object.entries(shown).forEach(([canvasId, [app, isJunk]]) => {
+      if (charts[canvasId]) renderChart(canvasId, app, isJunk);
+    });
+  });
 
   // Move and Remove only make sense with more than one chart.
   function updateChartControls() {
@@ -119,10 +144,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const box = document.createElement('div');
     box.className = 'chart-container';
     box.innerHTML = `
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <div>
-          <label>Select App: <select class="app-picker"></select></label>
-        </div>
+      <div class="chart-head">
+        <label>App <select class="app-picker"></select></label>
         <div class="chart-controls">
           <button class="toggle-junk-btn">Show Junk</button>
           <button class="move-up-btn">Move Up</button>
@@ -131,11 +154,10 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
       </div>
       <canvas id="${chartId}" width="400" height="100"></canvas>
-      <div class="junk-chart-wrapper" style="display: none; margin-top: 10px; border-top: 1px dashed #ccc; padding-top: 10px;">
-        <h5 style="margin-top: 0;">Junk Traffic</h5>
+      <div class="junk-chart-wrapper" style="display: none;">
+        <h5>Junk traffic</h5>
         <canvas id="${junkChartId}" width="400" height="100"></canvas>
-      </div>
-      <hr>`;
+      </div>`;
     container.appendChild(box);
 
     const picker = box.querySelector('.app-picker');
@@ -156,7 +178,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (box.nextElementSibling) container.insertBefore(box.nextElementSibling, box);
     });
     box.querySelector('.remove-chart-btn').addEventListener('click', () => {
-      [chartId, junkChartId].forEach(id => { if (charts[id]) { charts[id].destroy(); delete charts[id]; } });
+      [chartId, junkChartId].forEach(id => { if (charts[id]) { charts[id].destroy(); delete charts[id]; delete shown[id]; } });
       box.remove();
       updateChartControls();
     });
@@ -185,6 +207,7 @@ function toggle_dark_mode() {
   const isDarkMode = document.body.classList.toggle('dark-mode');
   localStorage.setItem('dark-mode', isDarkMode);
   document.getElementById('checkbox').checked = isDarkMode;
+  document.dispatchEvent(new Event('firewatch:theme'));  // charts redraw in the new colours
 }
 
 document.addEventListener('DOMContentLoaded', () => {
